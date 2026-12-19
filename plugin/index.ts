@@ -137,31 +137,45 @@ export default {
         return false
       }
     }
-    async function send(sid: string, title: string, text: string) {
-      const topic = await topicFor(sid, title)
-      if (!topic) return
+    // Доставка одного ответа. Возвращает false, если не ушло (сеть, Telegram недоступен):
+    // тогда ответ попадает в очередь и повторяется, а не теряется (19.12: ответ,
+    // готовый во время сбоя сети, пропадал безвозвратно).
+    async function deliver(item: Any): Promise<boolean> {
+      const topic = await topicFor(item.sid, item.title)
+      if (!topic) return false
       // 1) Нативное rich-сообщение: Telegram сам рисует таблицы, формулы ($…$ и $$…$$),
       //    списки, цитаты и код; лимит 32 768 знаков. Markdown от модели уходит почти как есть.
-      if (text.length <= 32000) {
-        const ok = await tg("sendRichMessage", {
-          chat_id: config().chat_id, message_thread_id: topic, rich_message: { markdown: text },
-        })
-        if (ok) return
+      if (!item.from && item.text.length <= 32000) {
+        if (await tg("sendRichMessage", {
+          chat_id: config().chat_id, message_thread_id: topic, rich_message: { markdown: item.text },
+        })) return true
+        item.from = 0        // разметку не приняли — идём запасным путём с начала
       }
       // 2) Запасной путь: HTML-куски, сложные формулы картинкой (matplotlib, локально).
-      for (const item of mdToTg(text) as Any[]) {
-        if (item.type === "formula") {
+      const parts = mdToTg(item.text) as Any[]
+      for (let i = item.from ?? 0; i < parts.length; i++) {
+        const part = parts[i]
+        let ok = false
+        if (part.type === "formula") {
           const out = `${tmpdir()}/tgcode-${process.pid}-${Date.now()}-${seq++}.png`
-          if (await renderFormula(item.latex, out) && existsSync(out)) {
-            const ok = await tgPhoto(topic, new Uint8Array(readFileSync(out)))
+          if (await renderFormula(part.latex, out) && existsSync(out)) {
+            ok = await tgPhoto(topic, new Uint8Array(readFileSync(out)))
             try { unlinkSync(out) } catch { /* tmp */ }
-            if (ok) continue
           }
-          await post(topic, item.fallback, { parse_mode: "HTML" })
+          if (!ok) ok = await post(topic, part.fallback, { parse_mode: "HTML" })
         } else {
-          if (!await post(topic, item.html, { parse_mode: "HTML" })) await post(topic, item.raw)
+          ok = await post(topic, part.html, { parse_mode: "HTML" }) || await post(topic, part.raw)
         }
+        if (!ok) { item.from = i; return false }     // ушло ровно до этого места
       }
+      return true
+    }
+    async function send(sid: string, title: string, text: string) {
+      const item = { sid, title, text, ts: Date.now() }
+      if (await deliver(item)) return
+      const box = load(OUTBOX_LOC, [])
+      box.push(item)
+      save(OUTBOX_LOC, box)
     }
 
     const controller = new AbortController()
@@ -169,6 +183,12 @@ export default {
     // событий общий. Зеркалит только экземпляр проекта самой сессии — иначе ответ
     // уходит в топик по числу загруженных проектов (19.12: пять копий подряд).
     const here = ctx.location?.directory
+    // Очередь неотправленного — свой файл у экземпляра каждого проекта: плагин
+    // загружается в нескольких проектах, и общую очередь они отправили бы по
+    // несколько раз.
+    let h = 5381
+    for (const ch of String(here ?? "")) h = ((h << 5) + h + ch.charCodeAt(0)) | 0
+    const OUTBOX_LOC = `${DIR}/outbox-${(h >>> 0).toString(16)}.json`
     const seen = new Set<string>()
     const WATCH = new Set([
       "session.text.ended", "session.inbox.delivered", "permission.asked",
@@ -274,6 +294,31 @@ export default {
         }
       }
     })()
-    return () => controller.abort()
+
+    // Очередь: то, что не ушло в Telegram (сеть пропала в момент ответа), повторяем
+    // каждые 20 секунд и держим сутки. Отправка идёт строго по порядку.
+    let flushing = false
+    const timer = setInterval(async () => {
+      if (flushing) return
+      flushing = true
+      try {
+        const box = load(OUTBOX_LOC, [])
+        if (!box.length) return
+        const delivered = new Set<number>()
+        for (const item of box) {
+          if (Date.now() - item.ts > 86400000) { delivered.add(item.ts); continue }   // старше суток
+          if (!(await deliver(item))) break                                          // ждём сеть, порядок не ломаем
+          delivered.add(item.ts)
+        }
+        // перечитываем: за время отправки могли добавиться новые ответы
+        save(OUTBOX_LOC, load(OUTBOX_LOC, []).filter((x: Any) => !delivered.has(x.ts)))
+      } catch (e) {
+        console.error("[tgcode] outbox", e)
+      } finally {
+        flushing = false
+      }
+    }, 20000)
+
+    return () => { controller.abort(); clearInterval(timer) }
   },
 }
