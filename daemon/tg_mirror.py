@@ -109,8 +109,12 @@ def bot_token():
     return ""
 
 
+LAST_ERROR = ""   # причина последней ошибки Bot API: "net: …" (сеть, повторить) или "api: …" (отказ Telegram)
+
+
 def tg(method, **params):
-    """Bot API. Возвращает result или None; причина ошибки — в лог."""
+    """Bot API. Возвращает result или None; причина ошибки — в LAST_ERROR и в логе."""
+    global LAST_ERROR
     token = bot_token()
     if not token:
         log("bot token not found (TGCODE_BOT_TOKEN or TG_TOKEN= in bot.env)")
@@ -131,12 +135,19 @@ def tg(method, **params):
             desc = json.load(e).get("description", "")
         except ValueError:
             desc = e.read(200).decode(errors="replace")
+        LAST_ERROR = "api: " + desc
         log(f"tg {method}: {desc}")
         return None
     except (urllib.error.URLError, ValueError, OSError) as e:
+        LAST_ERROR = "net: " + str(e)
         log(f"tg {method}: {e}")
         return None
-    return body.get("result") if body.get("ok") else (log(f"tg {method}: {body.get('description')}"), None)[1]
+    if not body.get("ok"):
+        LAST_ERROR = "api: " + str(body.get("description"))
+        log(f"tg {method}: {body.get('description')}")
+        return None
+    LAST_ERROR = ""
+    return body.get("result")
 
 
 def esc(s):
@@ -200,19 +211,19 @@ def reply(chat_id, thread_id, text):
 
 
 # ── доставка в сессию ──────────────────────────────────────────────────────────
-seen_ok = True   # реакция «прочитано» разрешена в группе (выключается после первого отказа)
+seen_ok = True   # реакция «прочитано» разрешена (выключается только при отказе Telegram по правам)
 
 
 def mark_seen(chat_id, message_id):
-    """Реакция 👀 на сообщение владельца — видно, что дошло, ещё до ответа."""
+    """Реакция 👀 на сообщение владельца — видно, что дошло, ещё до ответа.
+    Сетевой сбой — не повод выключать: попробуем на следующем сообщении."""
     global seen_ok
     if not seen_ok:
         return
-    res = tg("setMessageReaction", chat_id=chat_id, message_id=message_id,
-             reaction=[{"type": "emoji", "emoji": "👀"}])
-    if res is None:
+    if tg("setMessageReaction", chat_id=chat_id, message_id=message_id,
+          reaction=[{"type": "emoji", "emoji": "👀"}]) is None and LAST_ERROR.startswith("api:"):
         seen_ok = False
-        log("реакция «прочитано» недоступна в этой группе — выключаю")
+        log(f"реакция «прочитано» отключена: {LAST_ERROR}")
 
 
 def send_prompt(sid, text, files=None):
