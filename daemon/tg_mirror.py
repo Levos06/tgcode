@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""tgcode — зеркало OpenCode ↔ Telegram. Направление Telegram → OpenCode.
+
+Сообщения владельца в топиках супергруппы уходят промптом в соответствующую сессию.
+Топик = сессия. Соответствие лежит в <TGCODE_HOME>/topics.json (его пишет и плагин
+plugin/index.ts, который шлёт ответы ассистента в топики).
+
+Принимает: текст, фото и файлы (уходят вложениями), голосовые (расшифровка локальным
+mlx-whisper, если он установлен). Обрабатывает кнопки разрешений
+(perm|<once|always|reject>|<ключ>), которые плагин присылает, когда сессия ждёт разрешения.
+
+Запуск — launchd-агент (install/install.sh) или просто `python3 tg_mirror.py`.
+
+Секреты в коде не хранятся:
+  токен бота      — env TGCODE_BOT_TOKEN или строка TG_TOKEN= в файле
+                    $TGCODE_TOKEN_FILE, ~/.config/tgcode/bot.env
+  пароль сервера  — env OPENCODE_PASSWORD или ~/.config/opencode/service.json
+  адрес сервера   — env OPENCODE_SERVER (по умолчанию http://127.0.0.1:49374)
+
+Команды в любом топике группы (только владелец):
+  /new [название]   новая сессия + топик
+  /list             последние сессии и их топики
+  /topic <номер>    создать топик для сессии из списка /list
+"""
+import base64
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HOME = pathlib.Path.home()
+STATE = pathlib.Path(os.environ.get("TGCODE_HOME", str(HOME / ".config/tgcode")))
+INBOX = STATE / "inbox"
+CFG, TOPICS, INJ, PERMS, OFFSET = (
+    STATE / f"{n}.json" for n in ("config", "topics", "injected", "permissions", "offset")
+)
+LOG = STATE / "daemon.log"
+SERVER = os.environ.get("OPENCODE_SERVER", "http://127.0.0.1:49374").rstrip("/")
+TOKEN_FILES = [
+    pathlib.Path(os.environ["TGCODE_TOKEN_FILE"]) if os.environ.get("TGCODE_TOKEN_FILE") else None,
+    STATE / "bot.env",
+]
+WHISPER = {
+    "python": os.environ.get("TGCODE_WHISPER_PYTHON", str(HOME / ".venvs/tgcode/bin/python")),
+    "model": os.environ.get("TGCODE_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo"),
+    "language": os.environ.get("TGCODE_WHISPER_LANGUAGE", "ru"),
+}
+LABEL = {"once": "✅ разрешено (один раз)", "always": "✅ разрешено всегда", "reject": "⛔ отклонено"}
+COMMANDS = [
+    {"command": "new", "description": "New session + topic"},
+    {"command": "list", "description": "Recent sessions"},
+    {"command": "topic", "description": "Topic for a session from /list (/topic <n>)"},
+    {"command": "help", "description": "What the mirror can do"},
+]
+HELP = (
+    "OpenCode ↔ Telegram mirror.\n"
+    "Each topic is one session: your message goes to the session, the reply comes from the bot.\n"
+    "Photos and files can be sent here too — they go as attachments. Voice notes are transcribed.\n\n"
+    "/new [title] — new session with a topic\n"
+    "/list — recent sessions\n"
+    "/topic <n> — create a topic for a session from the list"
+)
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1))
+    os.replace(tmp, path)
+
+
+def bot_token():
+    if os.environ.get("TGCODE_BOT_TOKEN"):
+        return os.environ["TGCODE_BOT_TOKEN"]
+    for path in TOKEN_FILES:
+        if not path:
+            continue
+        try:
+            for line in path.read_text().splitlines():
+                if line.startswith("TG_TOKEN="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+        except OSError:
+            continue
+    return ""
+
+
+def tg(method, **params):
+    """Bot API. Возвращает result или None; причина ошибки — в лог."""
+    token = bot_token()
+    if not token:
+        log("bot token not found (TGCODE_BOT_TOKEN or TG_TOKEN= in bot.env)")
+        return None
+    payload = {}
+    for k, v in params.items():
+        if v is None:
+            continue
+        payload[k] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+    data = urllib.parse.urlencode(payload).encode()
+    try:
+        with urllib.request.urlopen(
+            "https://api.telegram.org/bot" + token + "/" + method, data=data, timeout=40
+        ) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            desc = json.load(e).get("description", "")
+        except ValueError:
+            desc = e.read(200).decode(errors="replace")
+        log(f"tg {method}: {desc}")
+        return None
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        log(f"tg {method}: {e}")
+        return None
+    return body.get("result") if body.get("ok") else (log(f"tg {method}: {body.get('description')}"), None)[1]
+
+
+def esc(s):
+    """message.text приходит простым текстом — перед отправкой как HTML экранируем."""
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# ── OpenCode server ────────────────────────────────────────────────────────────
+def oc_password():
+    if os.environ.get("OPENCODE_PASSWORD"):
+        return os.environ["OPENCODE_PASSWORD"]
+    try:
+        return json.loads((HOME / ".config/opencode/service.json").read_text()).get("password", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def oc(method, path, body=None, query=None):
+    """API локального сервера OpenCode (Basic auth)."""
+    url = SERVER + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", "Basic " + base64.b64encode(f"opencode:{oc_password()}".encode()).decode())
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        out = json.load(r)
+    return out.get("data", out)
+
+
+def session_by_topic(thread_id):
+    for sid, info in load(TOPICS, {}).items():
+        if info.get("topic") == thread_id:
+            return sid
+    return None
+
+
+def recent_sessions(limit=15):
+    return oc("GET", "/api/session", query={"location[directory]": str(HOME), "limit": limit}) or []
+
+
+def make_topic(sid, title):
+    """Создать топик для сессии, если его ещё нет. Возвращает message_thread_id или None."""
+    topics = load(TOPICS, {})
+    if topics.get(sid, {}).get("topic"):
+        return topics[sid]["topic"]
+    name = " ".join((title or "Untitled").split())[:120]
+    res = tg("createForumTopic", chat_id=load(CFG, {}).get("chat_id"), name=name)
+    if not res or "message_thread_id" not in res:
+        return None
+    topics[sid] = {"topic": res["message_thread_id"], "title": name}
+    save(TOPICS, topics)
+    return res["message_thread_id"]
+
+
+def reply(chat_id, thread_id, text):
+    tg("sendMessage", chat_id=chat_id, message_thread_id=thread_id, text=text,
+       disable_web_page_preview=True)
+
+
+# ── доставка в сессию ──────────────────────────────────────────────────────────
+seen_ok = True   # реакция «прочитано» разрешена в группе (выключается после первого отказа)
+
+
+def mark_seen(chat_id, message_id):
+    """Реакция 👀 на сообщение владельца — видно, что дошло, ещё до ответа."""
+    global seen_ok
+    if not seen_ok:
+        return
+    res = tg("setMessageReaction", chat_id=chat_id, message_id=message_id,
+             reaction=[{"type": "emoji", "emoji": "👀"}])
+    if res is None:
+        seen_ok = False
+        log("реакция «прочитано» недоступна в этой группе — выключаю")
+
+
+def send_prompt(sid, text, files=None):
+    """Промпт в сессию. Метка ставится ДО отправки: событие о доставке приходит
+    раньше, чем вернётся HTTP-ответ, и плагин не должен эхом повторить реплику."""
+    inj = load(INJ, {})
+    inj[sid] = {"text": text, "ts": int(time.time() * 1000)}
+    save(INJ, inj)
+    body = {"text": text}
+    if files:
+        body["files"] = files
+    oc("POST", f"/api/session/{sid}/prompt", body=body)
+    log(f"prompt → {sid} ({len(text)} chars{', files: ' + str(len(files)) if files else ''})")
+
+
+def download(file_id, name):
+    """Фото/файл/голосовое из Telegram → папка inbox; возвращает path или None."""
+    got = tg("getFile", file_id=file_id)
+    if not got or not got.get("file_path"):
+        return None
+    INBOX.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^\w.\-]+", "_", name)[-80:] or "file"
+    dest = INBOX / f"{int(time.time() * 1000)}_{safe}"
+    try:
+        with urllib.request.urlopen(
+            "https://api.telegram.org/file/bot" + bot_token() + "/" + got["file_path"], timeout=120
+        ) as r:
+            dest.write_bytes(r.read())
+    except (urllib.error.URLError, OSError) as e:
+        log(f"download {name}: {e}")
+        return None
+    return dest
+
+
+def transcribe(path):
+    """Голосовое → текст (локальный mlx-whisper). Возвращает текст или None."""
+    py = WHISPER["python"]
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not os.path.exists(py) or not os.path.exists(ffmpeg):
+        log("голосовое: нет mlx-whisper или ffmpeg — установи: python3 -m venv ~/.venvs/tgcode "
+            "&& ~/.venvs/tgcode/bin/pip install mlx-whisper")
+        return None
+    wav = path.with_suffix(".wav")
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", str(path), "-ar", "16000", "-ac", "1", str(wav)],
+            check=True, timeout=180,
+        )
+        code = (
+            "import json,sys,mlx_whisper;"
+            "r=mlx_whisper.transcribe(sys.argv[1],path_or_hf_repo=sys.argv[2],language=sys.argv[3]);"
+            "print(json.dumps(r['text'],ensure_ascii=False))"
+        )
+        r = subprocess.run(
+            [py, "-c", code, str(wav), WHISPER["model"], WHISPER["language"]],
+            capture_output=True, text=True, timeout=900,
+        )
+    except subprocess.SubprocessError as e:
+        log(f"голосовое: {e}")
+        return None
+    finally:
+        try:
+            wav.unlink()
+        except OSError:
+            pass
+    if r.returncode != 0:
+        log(f"голосовое: whisper не справился: {r.stderr.strip()[-300:]}")
+        return None
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1]).strip() or None
+    except (ValueError, IndexError):
+        return None
+
+
+# ── команды ────────────────────────────────────────────────────────────────────
+def cmd_new(chat_id, thread_id, text):
+    title = text.partition(" ")[2].strip() or f"Session {time.strftime('%d.%m %H:%M')}"
+    try:
+        ses = oc("POST", "/api/session", body={"title": title, "location": {"directory": str(HOME)}})
+    except Exception as e:  # noqa: BLE001
+        log(f"/new: {e}")
+        return reply(chat_id, thread_id, f"Could not create the session: {e}")
+    topic = make_topic(ses["id"], title)
+    if not topic:
+        return reply(chat_id, thread_id, "Session created, but the topic failed — the bot needs “Manage topics”.")
+    reply(chat_id, topic, f"Session “{title}” created. Write here — it goes to that session.")
+
+
+def cmd_list(chat_id, thread_id):
+    try:
+        sessions = recent_sessions(15)
+    except Exception as e:  # noqa: BLE001
+        log(f"/list: {e}")
+        return reply(chat_id, thread_id, f"Could not list sessions: {e}")
+    topics = load(TOPICS, {})
+    lines = ["Recent sessions:"]
+    for i, s in enumerate(sessions, 1):
+        mark = "💬" if topics.get(s["id"], {}).get("topic") else "·"
+        lines.append(f"{i}. {mark} {(s.get('title') or 'Untitled')[:60]}")
+    lines.append("\n/topic <n> — create a topic for a session")
+    reply(chat_id, thread_id, "\n".join(lines))
+
+
+def cmd_topic(chat_id, thread_id, arg):
+    try:
+        n = int(arg.split()[0])
+    except (ValueError, IndexError):
+        return reply(chat_id, thread_id, "Format: /topic <n from /list>")
+    sessions = recent_sessions(15)
+    if not 1 <= n <= len(sessions):
+        return reply(chat_id, thread_id, "No such number in the list.")
+    s = sessions[n - 1]
+    topic = make_topic(s["id"], s.get("title"))
+    if not topic:
+        return reply(chat_id, thread_id, "Could not create the topic — check the bot's “Manage topics” right.")
+    reply(chat_id, topic, f"Topic for “{(s.get('title') or 'Untitled')[:80]}” is ready. Write here.")
+
+
+# ── привязка группы ────────────────────────────────────────────────────────────
+def seed_topics():
+    """Топики для 12 недавних сессий — один раз, когда у бота есть права."""
+    cfg = load(CFG, {})
+    if cfg.get("seeded"):
+        return
+    made = 0
+    for s in reversed(recent_sessions(12)):
+        if make_topic(s["id"], s.get("title")):
+            made += 1
+            time.sleep(0.4)
+        else:
+            break          # прав не дали — попробуем, когда дадут
+    if made:
+        cfg = load(CFG, {})
+        cfg["seeded"] = True
+        save(CFG, cfg)
+        log(f"topics created for {made} recent sessions")
+
+
+def bind_group(chat):
+    """Первая супергруппа, куда бота добавили, становится зеркалом."""
+    cfg = load(CFG, {})
+    if cfg.get("chat_id") == chat["id"]:
+        return
+    cfg["chat_id"] = chat["id"]
+    cfg["title"] = chat.get("title", "")
+    cfg["bound_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save(CFG, cfg)
+    log(f"group bound: {chat.get('title')} {chat['id']}")
+    reply(chat["id"], 1, f"Mirror connected to “{chat.get('title', '')}”.\n\n{HELP}")
+    seed_topics()
+
+
+# ── обработка обновлений ───────────────────────────────────────────────────────
+def is_owner(user):
+    uid = (user or {}).get("id")
+    if not uid or (user or {}).get("is_bot"):
+        return False
+    cfg = load(CFG, {})
+    if cfg.get("user_id"):
+        return uid == cfg["user_id"]
+    # владелец ещё не назначен: им становится первый, кто написал команду в группе
+    if cfg.get("chat_id"):
+        cfg["user_id"] = uid
+        save(CFG, cfg)
+        log(f"owner set: {uid}")
+        return True
+    return False
+
+
+def handle_message(msg):
+    chat = msg.get("chat") or {}
+    if chat.get("type") not in ("supergroup", "group"):
+        return
+    user = msg.get("from") or {}
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    cfg = load(CFG, {})
+    # группа ещё не привязана: бота добавили в группу, но кто владелец — неизвестно.
+    # Владельцем становится первый человек, написавший здесь /start.
+    if not cfg.get("chat_id"):
+        if text.split(" ")[0].split("@")[0] == "/start" and not user.get("is_bot"):
+            bind_group(chat)
+            cfg = load(CFG, {})
+            cfg["user_id"] = user["id"]
+            save(CFG, cfg)
+            log(f"owner set: {user['id']}")
+            tg("setMyCommands", commands=COMMANDS, scope={"type": "chat", "chat_id": chat["id"]})
+        else:
+            return
+    if chat["id"] != cfg.get("chat_id") or not is_owner(user):
+        return
+    thread = msg.get("message_thread_id") or 1
+    if text.startswith("/"):
+        cmd, _, arg = text.partition(" ")
+        cmd = cmd.split("@")[0]
+        if cmd in ("/start", "/help"):
+            return reply(chat["id"], thread, HELP)
+        if cmd == "/new":
+            return cmd_new(chat["id"], thread, text)
+        if cmd == "/list":
+            return cmd_list(chat["id"], thread)
+        if cmd == "/topic":
+            return cmd_topic(chat["id"], thread, arg)
+        return
+    files = []
+    voice = False
+    if msg.get("voice") or msg.get("video_note"):
+        src = msg.get("voice") or msg.get("video_note")
+        p = download(src["file_id"], "voice.ogg")
+        mark_seen(chat["id"], msg["message_id"])
+        text = transcribe(p) if p else None
+        if not text:
+            return reply(chat["id"], thread, "Не расслышал голосовое — напиши текстом.")
+        voice = True
+    elif msg.get("photo"):
+        big = max(msg["photo"], key=lambda s: s.get("file_size") or 0)
+        p = download(big["file_id"], "photo.jpg")
+        if p:
+            files.append({"uri": "file://" + str(p), "name": p.name})
+    elif msg.get("document"):
+        d = msg["document"]
+        p = download(d["file_id"], d.get("file_name") or "document")
+        if p:
+            files.append({"uri": "file://" + str(p), "name": p.name})
+    if not text and not files:
+        return
+    sid = session_by_topic(thread)
+    if not sid:
+        if thread != 1:
+            reply(chat["id"], thread, "This topic is not linked to a session. /list — sessions, /topic <n> — link, /new — new.")
+        return
+    if not text:
+        text = "Посмотри вложение."
+    try:
+        send_prompt(sid, text, files or None)
+    except Exception as e:  # noqa: BLE001
+        log(f"prompt → {sid}: {e}")
+        return reply(chat["id"], thread, f"Could not pass it to the session: {e}")
+    if not voice:
+        mark_seen(chat["id"], msg["message_id"])
+
+
+def handle_callback(q):
+    """Нажатие кнопки под запросом разрешения → ответ серверу OpenCode."""
+    if not is_owner(q.get("from")):
+        return
+    parts = (q.get("data") or "").split("|")
+    if len(parts) != 3 or parts[0] != "perm":
+        return
+    _, decision, key = parts
+    item = load(PERMS, {}).get(key)
+    msg = q.get("message") or {}
+    if not item:
+        tg("answerCallbackQuery", callback_query_id=q["id"], text="The request is no longer active")
+        return
+    try:
+        oc("POST", f"/api/session/{item['sid']}/permission/{item['rid']}/reply", body={"decision": decision})
+    except Exception as e:  # noqa: BLE001
+        log(f"permission {decision} {key}: {e}")
+        return tg("answerCallbackQuery", callback_query_id=q["id"], text=f"Failed: {e}")
+    perms = load(PERMS, {})
+    perms.pop(key, None)
+    save(PERMS, perms)
+    if msg.get("message_id"):
+        tg("editMessageText", chat_id=msg["chat"]["id"], message_thread_id=msg.get("message_thread_id"),
+           message_id=msg["message_id"], text=esc(msg.get("text")) + f"\n\n{LABEL.get(decision, decision)}",
+           parse_mode="HTML")
+    tg("answerCallbackQuery", callback_query_id=q["id"], text=LABEL.get(decision, "Done"))
+    log(f"permission {decision}: {item['sid']} {item['rid']}")
+
+
+def handle_member(update):
+    """Бота повысили до админа — досеиваем топики."""
+    m = update.get("my_chat_member") or {}
+    chat = m.get("chat") or {}
+    if chat.get("type") not in ("supergroup", "group"):
+        return
+    if load(CFG, {}).get("chat_id") != chat["id"]:
+        return
+    if ((m.get("new_chat_member") or {}).get("status") or "") == "administrator":
+        log("bot is now an administrator")
+        seed_topics()
+
+
+def main():
+    if not bot_token():
+        sys.exit("bot token not found")
+    chat_id = load(CFG, {}).get("chat_id")
+    log(f"start, group: {chat_id or 'not bound'}")
+    if chat_id:
+        tg("setMyCommands", commands=COMMANDS, scope={"type": "chat", "chat_id": chat_id})
+    offset = load(OFFSET, {}).get("offset")
+    while True:
+        params = {"timeout": 30, **({"offset": offset} if offset is not None else {})}
+        try:
+            with urllib.request.urlopen(
+                "https://api.telegram.org/bot" + bot_token() + "/getUpdates",
+                data=urllib.parse.urlencode(params).encode(), timeout=45,
+            ) as r:
+                body = json.load(r)
+        except (urllib.error.URLError, ValueError, OSError) as e:
+            log(f"getUpdates: {e}")
+            time.sleep(5)
+            continue
+        if not body.get("ok"):
+            log(f"getUpdates: {body.get('description')}")
+            time.sleep(5)
+            continue
+        for u in body.get("result", []):
+            offset = u["update_id"] + 1
+            try:
+                if "message" in u:
+                    handle_message(u["message"])
+                elif "callback_query" in u:
+                    handle_callback(u["callback_query"])
+                elif "my_chat_member" in u:
+                    handle_member(u)
+            except Exception as e:  # noqa: BLE001
+                log(f"update {u.get('update_id')}: {e}")
+        save(OFFSET, {"offset": offset})
+
+
+if __name__ == "__main__":
+    main()
