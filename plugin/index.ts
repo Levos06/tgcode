@@ -189,6 +189,8 @@ export default {
     let h = 5381
     for (const ch of String(here ?? "")) h = ((h << 5) + h + ch.charCodeAt(0)) | 0
     const OUTBOX_LOC = `${DIR}/outbox-${(h >>> 0).toString(16)}.json`
+    // какой промпт хозяина уже показан в топике («💬»): sid → id последнего показанного сообщения
+    const ECHOED_LOC = `${DIR}/echoed-${(h >>> 0).toString(16)}.json`
     const seen = new Set<string>()
     const WATCH = new Set([
       "session.text.ended", "session.inbox.delivered", "permission.asked",
@@ -276,10 +278,17 @@ export default {
             const text = (ev.data.text ?? "").trim()
             if (text) await send(sid, info.title, text)
           } else {
+            // «💬» показываем только на НОВЫЙ промпт. Событие доставки срабатывает
+            // и при пробуждении сессии фоновым сторожем (тик каждые полчаса) — тогда
+            // последний промпт тот же, и повторять его не нужно (20.12: три одинаковых).
             const msgs = await ctx.session.context({ sessionID: sid })
             const last = [...msgs].reverse().find((m: Any) => m.type === "user")
             const text = (last?.text ?? "").trim()
             if (!text) continue
+            const echoed = load(ECHOED_LOC, {})
+            if (last.id && echoed[sid] === last.id) continue
+            echoed[sid] = last.id
+            save(ECHOED_LOC, echoed)
             const inj = load(INJECTED, {})
             const j = inj[sid]
             if (j && j.text === text && Date.now() - j.ts < 180000) continue   // уже написано в ТГ
