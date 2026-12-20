@@ -26,7 +26,7 @@ Telegram topic «OCC Unlooping»                  OpenCode session
 - **Permissions from the phone.** When a session asks for a permission, the topic gets a message with **Allow / Always / Deny** buttons.
 - **Seen + typing.** The bot reacts 👀 to your message the moment it is accepted and shows «typing…» while the session works.
 - **Photos, files and voice.** Photos and files go to the session as attachments. Voice notes are transcribed locally with `mlx-whisper` and sent as text.
-- **Voice replies.** The bot can answer with voice notes too: `/voice on` in a topic sends every reply there as a voice note as well, `/voice <text>` reads arbitrary text, `/voice` in reply to a bot message reads that message. Synthesis is local: Qwen3-TTS via `mlx-audio` with voice cloning from a reference recording, or the built-in macOS `say` voice.
+- **Voice replies.** The bot can answer with voice notes too: `/voice on` in a topic sends every reply there as a voice note as well, `/voice <text>` reads arbitrary text, `/voice` in reply to a bot message reads that message. The default voice is a neutral synthetic one shipped with the repository; a user can switch to their own with `/voice setup` by recording 5–7 seconds. Synthesis is local: Qwen3-TTS via `mlx-audio`, or the built-in macOS `say` voice.
 - **Failure notice.** If a session dies with an error, the topic gets the error instead of silence.
 
 ## Requirements
@@ -61,6 +61,8 @@ TGCODE_HOME=~/.config/tgcode python3 ~/tgcode/daemon/tg_mirror.py
 | `/voice <text>` | read the text aloud as a voice note |
 | `/voice` (in reply to the bot) | read that message aloud |
 | `/voice on` / `/voice off` | also send the replies in this topic as voice notes |
+| `/voice setup` | record 5–7 seconds of your voice: the next voice note you send becomes the reference |
+| `/voice default` | back to the bundled synthetic voice |
 
 Answers that could not reach Telegram (network dropped at the wrong moment) are queued and retried every 20 seconds for up to a day, in order, instead of being lost.
 
@@ -84,19 +86,15 @@ For voice notes:
 python3 -m venv ~/.venvs/tgcode && ~/.venvs/tgcode/bin/pip install mlx-whisper   # Apple Silicon
 ```
 
-For voice replies, add a `tts` block to `config.json`. Without it the built-in macOS `say` voice is used:
+For voice replies, no setup is needed: the default is a neutral **synthetic voice bundled in the repository** (`tts/voices/default.wav`). To read in the user's own voice, the bot asks for a 5–7 second voice note (`/voice setup`), transcribes it locally and uses it as the cloning reference — nothing is uploaded anywhere.
+
+Synthesis needs `mlx-audio` in some environment; `tts.py` re-runs itself there via `--python`. Point the daemon at it in `config.json` (the key is optional — without `mlx-audio` the built-in macOS `say` voice is used):
 
 ```json
-"tts": {
-  "engine": "qwen",
-  "python": "~/.venvs/mlxtts/bin/python",
-  "ref": "~/my-voice.wav",
-  "ref_text": "what is said in the reference recording",
-  "model": "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
-}
+"tts": { "python": "~/.venvs/mlxtts/bin/python" }
 ```
 
-`mlx-audio` goes into `python`'s environment; `ref` is 3–20 seconds of clean speech and `ref_text` its exact transcript (the base model clones a voice only from both). Code blocks, tables and formulas are not read aloud, only the prose, up to 1200 characters.
+Code blocks, tables and formulas are not read aloud, only the prose, up to 1200 characters.
 
 ## Notes and limits
 

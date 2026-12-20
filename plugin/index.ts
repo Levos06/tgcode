@@ -185,14 +185,16 @@ export default {
       const st = config().tts || {}
       mkdirSync(`${DIR}/out`, { recursive: true })
       const out = `${DIR}/out/voice-${process.pid}-${Date.now()}-${seq++}.ogg`
-      const args = [HERE + "../tts/tts.py", "--out", out, "--engine", st.engine || "say"]
-      for (const [key, flag] of [["ref", "--ref"], ["ref_text", "--ref-text"], ["model", "--model"], ["voice", "--voice"]] as const) {
+      // tts.py запускается системным python, а в окружение с mlx-audio перезапускается сам (--python)
+      const args = [HERE + "../tts/tts.py", "--out", out, "--engine", st.engine || "auto"]
+      for (const [key, flag] of [["python", "--python"], ["ref", "--ref"], ["ref_text", "--ref-text"], ["model", "--model"], ["voice", "--voice"]] as const) {
         if (st[key]) args.push(flag, expand(String(st[key])))
       }
-      args.push("--ffmpeg", st.ffmpeg || "/opt/homebrew/bin/ffmpeg")
+      const ffmpeg = st.ffmpeg || (existsSync("/opt/homebrew/bin/ffmpeg") ? "/opt/homebrew/bin/ffmpeg" : "ffmpeg")
+      args.push("--ffmpeg", ffmpeg)
       return new Promise((resolve) => {
         try {
-          const p = spawn(expand(String(st.python || "/usr/bin/python3")), args, { stdio: ["pipe", "ignore", "ignore"] })
+          const p = spawn(existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3", args, { stdio: ["pipe", "ignore", "ignore"] })
           p.on("error", () => resolve(null))
           p.on("close", (code) => resolve(code === 0 && existsSync(out) ? out : null))
           p.stdin.end(text)

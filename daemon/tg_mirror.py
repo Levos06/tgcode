@@ -38,8 +38,9 @@ import urllib.request
 HOME = pathlib.Path.home()
 STATE = pathlib.Path(os.environ.get("TGCODE_HOME", str(HOME / ".config/tgcode")))
 INBOX = STATE / "inbox"
-CFG, TOPICS, INJ, PERMS, OFFSET = (
-    STATE / f"{n}.json" for n in ("config", "topics", "injected", "permissions", "offset")
+CFG, TOPICS, INJ, PERMS, OFFSET, SETUP = (
+    STATE / f"{n}.json"
+    for n in ("config", "topics", "injected", "permissions", "offset", "voice_setup")
 )
 LOG = STATE / "daemon.log"
 SERVER = os.environ.get("OPENCODE_SERVER", "http://127.0.0.1:49374").rstrip("/")
@@ -57,7 +58,7 @@ COMMANDS = [
     {"command": "new", "description": "New session + topic"},
     {"command": "list", "description": "Recent sessions"},
     {"command": "topic", "description": "Topic for a session from /list (/topic <n>)"},
-    {"command": "voice", "description": "Read aloud: /voice <text>, /voice on|off"},
+    {"command": "voice", "description": "Read aloud: /voice <text>, /voice on|off, /voice setup"},
     {"command": "help", "description": "What the mirror can do"},
 ]
 HELP = (
@@ -69,7 +70,9 @@ HELP = (
     "/topic <n> — create a topic for a session from the list\n"
     "/voice <text> — read the text aloud as a voice note\n"
     "/voice (in reply to the bot) — read that message aloud\n"
-    "/voice on | off — also send the replies in this topic as voice notes"
+    "/voice on | off — also send the replies in this topic as voice notes\n"
+    "/voice setup — record 5–7 seconds of your voice to read in it\n"
+    "/voice default — back to the standard synthetic voice"
 )
 
 
@@ -249,17 +252,22 @@ def tts_settings():
     return {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in st.items()}
 
 
+def ffmpeg_bin():
+    return tts_settings().get("ffmpeg") or shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+
+
 def speak(text):
-    """Текст → OGG/Opus для голосового сообщения. Возвращает путь или None."""
+    """Текст → OGG/Opus для голосового сообщения. Возвращает путь или None.
+    Без личного референса читает стандартный синтетический голос из репозитория."""
     st = tts_settings()
     script = pathlib.Path(__file__).resolve().parent.parent / "tts" / "tts.py"
     out_dir = STATE / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"voice-{int(time.time() * 1000)}.ogg"
-    ffmpeg = st.get("ffmpeg") or shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-    cmd = [st.get("python") or sys.executable, str(script), "--out", str(out),
-           "--engine", st.get("engine", "say"), "--ffmpeg", ffmpeg]
-    for key, flag in (("ref", "--ref"), ("ref_text", "--ref-text"), ("model", "--model"), ("voice", "--voice")):
+    cmd = [sys.executable, str(script), "--out", str(out), "--engine", st.get("engine", "auto"),
+           "--ffmpeg", ffmpeg_bin()]
+    for key, flag in (("python", "--python"), ("ref", "--ref"), ("ref_text", "--ref-text"),
+                      ("model", "--model"), ("voice", "--voice")):
         if st.get(key):
             cmd += [flag, str(st[key])]
     try:
@@ -271,6 +279,97 @@ def speak(text):
         log(f"tts не справился: {(r.stderr or r.stdout).strip()[-300:]}")
         return None
     return out
+
+
+def has_personal_voice():
+    return bool(tts_settings().get("ref"))
+
+
+def voice_hint():
+    """Один раз говорим, что голос синтетический, и как записать свой."""
+    cfg = load(CFG, {})
+    if has_personal_voice() or cfg.get("voice_hint_shown"):
+        return ""
+    cfg["voice_hint_shown"] = True
+    save(CFG, cfg)
+    return "\n\nℹ️ Это стандартный синтетический голос. Если хотите живой — своим голосом: " \
+           "наберите /voice setup и запишите 5–7 секунд речи."
+
+
+def adopt_voice(src, user_id):
+    """Голосовое 3–20 с → референс для клона: wav + расшифровка.
+    Возвращает (wav, text) или (None, причина)."""
+    try:
+        probe = subprocess.run(
+            [ffmpeg_bin().replace("ffmpeg", "ffprobe"), "-v", "error", "-show_entries",
+             "format=duration", "-of", "csv=p=0", str(src)],
+            capture_output=True, text=True, timeout=30,
+        )
+        dur = float(probe.stdout.strip() or 0)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        dur = 0.0
+    if dur and dur < 3:
+        return None, "Слишком короткая запись — нужно 5–7 секунд речи."
+    voices = STATE / "voices"
+    voices.mkdir(parents=True, exist_ok=True)
+    wav = voices / f"{user_id}.wav"
+    try:
+        subprocess.run(
+            [ffmpeg_bin(), "-y", "-loglevel", "error", "-i", str(src), "-t", "20",
+             "-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
+            check=True, timeout=120,
+        )
+    except subprocess.SubprocessError as e:
+        log(f"voice setup: {e}")
+        return None, "Не удалось обработать запись."
+    text = transcribe(wav)
+    if not text or len(text) < 8:
+        return None, "Не расслышал речь в записи — запишите ещё раз, чуть громче."
+    return wav, text
+
+
+def set_personal_voice(user_id, wav, text):
+    cfg = load(CFG, {})
+    tts = dict(cfg.get("tts") or {})
+    tts.pop("voice", None)
+    tts["ref"] = str(wav)
+    tts["ref_text"] = text
+    cfg["tts"] = tts
+    save(CFG, cfg)
+
+
+def clear_personal_voice():
+    cfg = load(CFG, {})
+    tts = dict(cfg.get("tts") or {})
+    tts.pop("ref", None)
+    tts.pop("ref_text", None)
+    cfg["tts"] = tts
+    save(CFG, cfg)
+
+
+def handle_voice_reference(chat, thread, msg):
+    """Голосовое, присланное после /voice setup, — не промпт, а образец голоса."""
+    user_id = (msg.get("from") or {}).get("id")
+    setup = load(SETUP, {})
+    setup.pop(str(user_id), None)
+    save(SETUP, setup)
+    tg("sendChatAction", chat_id=chat["id"], message_thread_id=thread, action="record_voice")
+    src = download(msg["voice"]["file_id"], "reference.ogg")
+    if not src:
+        return reply(chat["id"], thread, "Не получилось скачать запись — попробуйте ещё раз.")
+    wav, text = adopt_voice(src, user_id)
+    try:
+        src.unlink()
+    except OSError:
+        pass
+    if not wav:
+        return reply(chat["id"], thread, text)
+    set_personal_voice(user_id, wav, text)
+    log(f"personal voice set for {user_id} ({len(text)} chars of reference text)")
+    reply(chat["id"], thread, "Готово — теперь читаю вашим голосом. Так это звучит:")
+    path = speak("Привет. Теперь я говорю вашим голосом. Стандартный синтетический голос можно вернуть командой voice default.")
+    if path:
+        send_voice(chat["id"], thread, path)
 
 
 def send_voice(chat_id, thread_id, path):
@@ -320,24 +419,41 @@ def set_voice(sid, on):
     save(TOPICS, topics)
 
 
-def cmd_voice(chat_id, thread_id, arg, msg):
-    """/voice <текст> | /voice в ответ на сообщение бота | /voice on|off."""
+def cmd_voice(chat_id, thread_id, arg, msg, user_id):
+    """/voice <текст> | /voice в ответ на сообщение бота | /voice on|off | /voice setup | /voice default."""
     arg = (arg or "").strip()
     sid = session_by_topic(thread_id)
     low = arg.lower()
+    if low in ("setup", "настроить", "записать", "мой голос"):
+        setup = load(SETUP, {})
+        setup[str(user_id)] = {"ts": int(time.time()), "chat": chat_id, "thread": thread_id}
+        save(SETUP, setup)
+        return reply(chat_id, thread_id,
+                     "Запишите голосовое на 5–7 секунд — любую фразу спокойным голосом, без шума — "
+                     "и пришлите сюда. Я расшифрую его и буду читать вашим голосом.\n"
+                     "Передумали — просто не присылайте ничего (запрос сгорит через 15 минут).")
+    if low in ("default", "стандарт", "сброс"):
+        clear_personal_voice()
+        reply(chat_id, thread_id, "Вернул стандартный синтетический голос. Так он звучит:")
+        path = speak("Это стандартный голос ассистента. Синтетический и нейтральный.")
+        if path:
+            send_voice(chat_id, thread_id, path)
+        return
     if low in ("on", "вкл", "1", "off", "выкл", "0"):
         if not sid:
             return reply(chat_id, thread_id, "This topic is not linked to a session — /list and /topic <n> first.")
         on = low in ("on", "вкл", "1")
         set_voice(sid, on)
-        return reply(chat_id, thread_id, "🔊 Голосовые ответы включены для этого топика." if on
-                     else "Голосовые ответы выключены — только текст.")
+        text = ("🔊 Голосовые ответы включены для этого топика." if on
+                else "Голосовые ответы выключены — только текст.")
+        return reply(chat_id, thread_id, text + (voice_hint() if on else ""))
     text = arg
     if not text:
         r = msg.get("reply_to_message") or {}
         if not (r.get("from") or {}).get("is_bot"):
             return reply(chat_id, thread_id,
-                         "Формат: /voice <текст>, /voice в ответ на сообщение бота или /voice on|off.")
+                         "Формат: /voice <текст>, /voice в ответ на сообщение бота, /voice on|off, "
+                         "/voice setup — записать свой голос.")
         rich = r.get("rich_message") or {}
         text = (r.get("text") or rich.get("text") or r.get("caption") or "").strip()
     if not text:
@@ -347,6 +463,9 @@ def cmd_voice(chat_id, thread_id, arg, msg):
     if not path:
         return reply(chat_id, thread_id, "Не удалось синтезировать голос — смотри daemon.log.")
     send_voice(chat_id, thread_id, path)
+    hint = voice_hint()
+    if hint:
+        reply(chat_id, thread_id, hint.strip())
 
 
 def download(file_id, name):
@@ -376,7 +495,7 @@ def transcribe(path):
         log("голосовое: нет mlx-whisper или ffmpeg — установи: python3 -m venv ~/.venvs/tgcode "
             "&& ~/.venvs/tgcode/bin/pip install mlx-whisper")
         return None
-    wav = path.with_suffix(".wav")
+    wav = path.with_name(path.stem + ".16k.wav")   # отдельное имя: на входе бывает уже .wav
     try:
         subprocess.run(
             [ffmpeg, "-y", "-loglevel", "error", "-i", str(path), "-ar", "16000", "-ac", "1", str(wav)],
@@ -537,10 +656,14 @@ def handle_message(msg):
         if cmd == "/topic":
             return cmd_topic(chat["id"], thread, arg)
         if cmd == "/voice":
-            return cmd_voice(chat["id"], thread, arg, msg)
+            return cmd_voice(chat["id"], thread, arg, msg, user["id"])
         return
     files = []
     voice = False
+    pending = load(SETUP, {}).get(str(user.get("id")))
+    if msg.get("voice") and pending and time.time() - pending.get("ts", 0) < 900:
+        # после /voice setup голосовое — образец голоса, а не промпт
+        return handle_voice_reference(chat, thread, msg)
     if msg.get("voice") or msg.get("video_note"):
         src = msg.get("voice") or msg.get("video_note")
         p = download(src["file_id"], "voice.ogg")
