@@ -26,6 +26,7 @@ Telegram topic «OCC Unlooping»                  OpenCode session
 - **Permissions from the phone.** When a session asks for a permission, the topic gets a message with **Allow / Always / Deny** buttons.
 - **Seen + typing.** The bot reacts 👀 to your message the moment it is accepted and shows «typing…» while the session works.
 - **Photos, files and voice.** Photos and files go to the session as attachments. Voice notes are transcribed locally with `mlx-whisper` and sent as text.
+- **Voice replies.** The bot can answer with voice notes too: `/voice on` in a topic sends every reply there as a voice note as well, `/voice <text>` reads arbitrary text, `/voice` in reply to a bot message reads that message. Synthesis is local: Qwen3-TTS via `mlx-audio` with voice cloning from a reference recording, or the built-in macOS `say` voice.
 - **Failure notice.** If a session dies with an error, the topic gets the error instead of silence.
 
 ## Requirements
@@ -57,6 +58,11 @@ TGCODE_HOME=~/.config/tgcode python3 ~/tgcode/daemon/tg_mirror.py
 | `/new [title]` | new session with a topic |
 | `/list` | 15 recent sessions (💬 marks those with a topic) |
 | `/topic <n>` | create a topic for a session from the list |
+| `/voice <text>` | read the text aloud as a voice note |
+| `/voice` (in reply to the bot) | read that message aloud |
+| `/voice on` / `/voice off` | also send the replies in this topic as voice notes |
+
+Answers that could not reach Telegram (network dropped at the wrong moment) are queued and retried every 20 seconds for up to a day, in order, instead of being lost.
 
 ## Configuration
 
@@ -77,6 +83,20 @@ For voice notes:
 ```bash
 python3 -m venv ~/.venvs/tgcode && ~/.venvs/tgcode/bin/pip install mlx-whisper   # Apple Silicon
 ```
+
+For voice replies, add a `tts` block to `config.json`. Without it the built-in macOS `say` voice is used:
+
+```json
+"tts": {
+  "engine": "qwen",
+  "python": "~/.venvs/mlxtts/bin/python",
+  "ref": "~/my-voice.wav",
+  "ref_text": "what is said in the reference recording",
+  "model": "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+}
+```
+
+`mlx-audio` goes into `python`'s environment; `ref` is 3–20 seconds of clean speech and `ref_text` its exact transcript (the base model clones a voice only from both). Code blocks, tables and formulas are not read aloud, only the prose, up to 1200 characters.
 
 ## Notes and limits
 

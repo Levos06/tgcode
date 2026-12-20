@@ -57,6 +57,7 @@ COMMANDS = [
     {"command": "new", "description": "New session + topic"},
     {"command": "list", "description": "Recent sessions"},
     {"command": "topic", "description": "Topic for a session from /list (/topic <n>)"},
+    {"command": "voice", "description": "Read aloud: /voice <text>, /voice on|off"},
     {"command": "help", "description": "What the mirror can do"},
 ]
 HELP = (
@@ -65,7 +66,10 @@ HELP = (
     "Photos and files can be sent here too — they go as attachments. Voice notes are transcribed.\n\n"
     "/new [title] — new session with a topic\n"
     "/list — recent sessions\n"
-    "/topic <n> — create a topic for a session from the list"
+    "/topic <n> — create a topic for a session from the list\n"
+    "/voice <text> — read the text aloud as a voice note\n"
+    "/voice (in reply to the bot) — read that message aloud\n"
+    "/voice on | off — also send the replies in this topic as voice notes"
 )
 
 
@@ -237,6 +241,112 @@ def send_prompt(sid, text, files=None):
         body["files"] = files
     oc("POST", f"/api/session/{sid}/prompt", body=body)
     log(f"prompt → {sid} ({len(text)} chars{', files: ' + str(len(files)) if files else ''})")
+
+
+# ── исходящие голосовые (синтез речи) ────────────────────────────────────────
+def tts_settings():
+    st = load(CFG, {}).get("tts") or {}
+    return {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in st.items()}
+
+
+def speak(text):
+    """Текст → OGG/Opus для голосового сообщения. Возвращает путь или None."""
+    st = tts_settings()
+    script = pathlib.Path(__file__).resolve().parent.parent / "tts" / "tts.py"
+    out_dir = STATE / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"voice-{int(time.time() * 1000)}.ogg"
+    ffmpeg = st.get("ffmpeg") or shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    cmd = [st.get("python") or sys.executable, str(script), "--out", str(out),
+           "--engine", st.get("engine", "say"), "--ffmpeg", ffmpeg]
+    for key, flag in (("ref", "--ref"), ("ref_text", "--ref-text"), ("model", "--model"), ("voice", "--voice")):
+        if st.get(key):
+            cmd += [flag, str(st[key])]
+    try:
+        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=600)
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"tts: {e}")
+        return None
+    if r.returncode != 0 or not out.exists():
+        log(f"tts не справился: {(r.stderr or r.stdout).strip()[-300:]}")
+        return None
+    return out
+
+
+def send_voice(chat_id, thread_id, path):
+    """sendVoice (multipart): файл уходит как голосовое сообщение."""
+    token = bot_token()
+    if not token:
+        return None
+    boundary = "----tgcode" + os.urandom(12).hex()
+    parts = []
+    for name, value in (("chat_id", chat_id), ("message_thread_id", thread_id)):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="voice"; filename="voice.ogg"\r\n'
+        f"Content-Type: audio/ogg\r\n\r\n".encode() + path.read_bytes() + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(
+        "https://api.telegram.org/bot" + token + "/sendVoice", data=b"".join(parts), method="POST"
+    )
+    req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            desc = json.load(e).get("description", "")
+        except ValueError:
+            desc = e.read(200).decode(errors="replace")
+        log(f"tg sendVoice: {desc}")
+        return None
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        log(f"tg sendVoice: {e}")
+        return None
+    if not body.get("ok"):
+        log(f"tg sendVoice: {body.get('description')}")
+        return None
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return body.get("result")
+
+
+def set_voice(sid, on):
+    topics = load(TOPICS, {})
+    topics.setdefault(sid, {})["voice"] = on
+    save(TOPICS, topics)
+
+
+def cmd_voice(chat_id, thread_id, arg, msg):
+    """/voice <текст> | /voice в ответ на сообщение бота | /voice on|off."""
+    arg = (arg or "").strip()
+    sid = session_by_topic(thread_id)
+    low = arg.lower()
+    if low in ("on", "вкл", "1", "off", "выкл", "0"):
+        if not sid:
+            return reply(chat_id, thread_id, "This topic is not linked to a session — /list and /topic <n> first.")
+        on = low in ("on", "вкл", "1")
+        set_voice(sid, on)
+        return reply(chat_id, thread_id, "🔊 Голосовые ответы включены для этого топика." if on
+                     else "Голосовые ответы выключены — только текст.")
+    text = arg
+    if not text:
+        r = msg.get("reply_to_message") or {}
+        if not (r.get("from") or {}).get("is_bot"):
+            return reply(chat_id, thread_id,
+                         "Формат: /voice <текст>, /voice в ответ на сообщение бота или /voice on|off.")
+        rich = r.get("rich_message") or {}
+        text = (r.get("text") or rich.get("text") or r.get("caption") or "").strip()
+    if not text:
+        return reply(chat_id, thread_id, "В этом сообщении нет текста, чтобы прочитать его вслух.")
+    tg("sendChatAction", chat_id=chat_id, message_thread_id=thread_id, action="record_voice")
+    path = speak(text)
+    if not path:
+        return reply(chat_id, thread_id, "Не удалось синтезировать голос — смотри daemon.log.")
+    send_voice(chat_id, thread_id, path)
 
 
 def download(file_id, name):
@@ -426,6 +536,8 @@ def handle_message(msg):
             return cmd_list(chat["id"], thread)
         if cmd == "/topic":
             return cmd_topic(chat["id"], thread, arg)
+        if cmd == "/voice":
+            return cmd_voice(chat["id"], thread, arg, msg)
         return
     files = []
     voice = False

@@ -172,10 +172,60 @@ export default {
     }
     async function send(sid: string, title: string, text: string) {
       const item = { sid, title, text, ts: Date.now() }
-      if (await deliver(item)) return
+      if (await deliver(item)) { void voiceReply(sid, text); return }
       const box = load(OUTBOX_LOC, [])
       box.push(item)
       save(OUTBOX_LOC, box)
+    }
+
+    // Исходящее голосовое: если для топика включено «/voice on», ответ дублируется
+    // голосовым сообщением. Синтез — локальный (tts/tts.py), настройки в config.tts.
+    function expand(p: string) { return p.replace(/^~/, homedir()) }
+    function speak(text: string): Promise<string | null> {
+      const st = config().tts || {}
+      mkdirSync(`${DIR}/out`, { recursive: true })
+      const out = `${DIR}/out/voice-${process.pid}-${Date.now()}-${seq++}.ogg`
+      const args = [HERE + "../tts/tts.py", "--out", out, "--engine", st.engine || "say"]
+      for (const [key, flag] of [["ref", "--ref"], ["ref_text", "--ref-text"], ["model", "--model"], ["voice", "--voice"]] as const) {
+        if (st[key]) args.push(flag, expand(String(st[key])))
+      }
+      args.push("--ffmpeg", st.ffmpeg || "/opt/homebrew/bin/ffmpeg")
+      return new Promise((resolve) => {
+        try {
+          const p = spawn(expand(String(st.python || "/usr/bin/python3")), args, { stdio: ["pipe", "ignore", "ignore"] })
+          p.on("error", () => resolve(null))
+          p.on("close", (code) => resolve(code === 0 && existsSync(out) ? out : null))
+          p.stdin.end(text)
+        } catch { resolve(null) }
+      })
+    }
+    async function tgVoice(topic: number, bytes: Uint8Array): Promise<boolean> {
+      const t = token()
+      if (!t) return false
+      const fd = new FormData()
+      fd.append("chat_id", String(config().chat_id))
+      fd.append("message_thread_id", String(topic))
+      fd.append("voice", new Blob([bytes], { type: "audio/ogg" }), "voice.ogg")
+      try {
+        const r = await fetch(`https://api.telegram.org/bot${t}/sendVoice`, {
+          method: "POST", body: fd, signal: AbortSignal.timeout(60000),
+        })
+        const j: Any = await r.json()
+        if (!j.ok) console.error(`[tgcode] sendVoice: ${j.description}`)
+        return !!j.ok
+      } catch (e) {
+        console.error(`[tgcode] sendVoice: ${e}`)
+        return false
+      }
+    }
+    async function voiceReply(sid: string, text: string) {
+      const topic = load(TOPICS, {})[sid]
+      if (!topic?.topic || !topic.voice) return
+      const file = await speak(text)
+      if (!file) return
+      const bytes = new Uint8Array(readFileSync(file))
+      try { unlinkSync(file) } catch { /* tmp */ }
+      await tgVoice(topic.topic, bytes)
     }
 
     const controller = new AbortController()
