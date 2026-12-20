@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, unlinkSyn
 import { homedir, tmpdir } from "node:os"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
-import { mdToTg } from "./md.js"
+import { mdToTg, protectDollars } from "./md.js"
 
 const HERE = fileURLToPath(new URL(".", import.meta.url))
 const PYTHON = "/usr/bin/python3"
@@ -145,9 +145,10 @@ export default {
       if (!topic) return false
       // 1) Нативное rich-сообщение: Telegram сам рисует таблицы, формулы ($…$ и $$…$$),
       //    списки, цитаты и код; лимит 32 768 знаков. Markdown от модели уходит почти как есть.
+      //    Доллары-не-формулы экранируются: Telegram иначе склеит «$4,55, остаток $6,72» в формулу.
       if (!item.from && item.text.length <= 32000) {
         if (await tg("sendRichMessage", {
-          chat_id: config().chat_id, message_thread_id: topic, rich_message: { markdown: item.text },
+          chat_id: config().chat_id, message_thread_id: topic, rich_message: { markdown: protectDollars(item.text) },
         })) return true
         item.from = 0        // разметку не приняли — идём запасным путём с начала
       }
@@ -343,7 +344,14 @@ export default {
             save(ECHOED_LOC, echoed)
             const inj = load(INJECTED, {})
             const j = inj[sid]
-            if (j && j.text === text && Date.now() - j.ts < 180000) continue   // уже написано в ТГ
+            // «уже написано в ТГ»: текст совпадает — и запись ещё не израсходована. Окно 30 минут:
+            // 20.12 промпт из ТГ ждал в очереди 3 минуты, пока сессия была занята, окно в 180 с
+            // истекло — и «💬 Лев» продублировал сообщение, которое и так пришло из топика.
+            if (j && String(j.text ?? "").trim() === text && Date.now() - j.ts < 1800000) {
+              delete inj[sid]                      // израсходовали: тот же текст с десктопа покажем
+              save(INJECTED, inj)
+              continue
+            }
             // метка хозяина (owner_label в config.json) — по ней видно, чья это реплика
             const topic = await topicFor(sid, info.title)
             if (topic) await post(topic,
