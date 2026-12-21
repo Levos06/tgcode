@@ -622,6 +622,88 @@ def is_owner(user):
     return False
 
 
+def plain_text_of(m):
+    """Текст сообщения любым способом: text, rich_message (блоки бота), подпись, иначе описание медиа."""
+    if not m:
+        return ""
+    t = (m.get("text") or "").strip()
+    if t:
+        return t
+    rich = m.get("rich_message") or {}
+    t = (rich.get("text") or "").strip()
+    if t:
+        return t
+    parts = []
+    for b in rich.get("blocks") or []:
+        x = b.get("text")
+        if isinstance(x, str):
+            parts.append(x)
+        elif isinstance(x, list):
+            for it in x:
+                if isinstance(it, str):
+                    parts.append(it)
+                elif isinstance(it, dict) and it.get("type") == "mathematical_expression":
+                    parts.append("$" + str(it.get("expression") or "") + "$")
+        parts.append("\n")
+    t = "".join(parts).strip()
+    if t:
+        return t
+    t = (m.get("caption") or "").strip()
+    if t:
+        return t
+    for key, label in (("photo", "фото"), ("video", "видео"), ("video_note", "видеосообщение"), ("voice", "голосовое"),
+                       ("audio", "аудио"), ("document", "файл"), ("sticker", "стикер"), ("animation", "анимация")):
+        if m.get(key):
+            return f"[{label}]"
+    return ""
+
+
+def reply_context(msg):
+    """Ответ (reply) или цитата в Telegram → префикс промпта.
+
+    21.12: сессия получала только текст Льва и не видела, на какое сообщение он отвечает
+    («цитаты до меня не доезжают»). Теперь в промпте стоит, на что ответ: выделенный фрагмент
+    (quote) или начало того сообщения; кто его автор — бот или сам Лев."""
+    r = msg.get("reply_to_message") or {}
+    info = msg.get("reply_to") or {}
+    if r.get("forum_topic_created") or r.get("general_forum_topic_created"):
+        r = {}                                   # ответ на «корень» топика — не ответ на сообщение
+    q = msg.get("quote") or info.get("quote") or {}
+    qtext = (q.get("text") or "").strip()
+    rtext = plain_text_of(r)
+    ext = msg.get("external_reply") or {}
+    etext = ((ext.get("text") or ext.get("title") or "").strip()) if isinstance(ext, dict) else ""
+    if not qtext and not rtext and not etext:
+        return ""
+    out = []
+    if etext:
+        cut = etext[:900] + ("…" if len(etext) > 900 else "")
+        out.append("[Ответ в Telegram на сообщение из другого чата:]")
+        out.append("> " + cut.replace("\n", "\n> "))
+    else:
+        origin = info.get("origin") or {}
+        sender = origin.get("sender_user") or r.get("from") or {}
+        if origin.get("type") == "hidden_user" or origin.get("type") == "channel":
+            who = "сообщения из канала «%s»" % (origin.get("sender_chat_name") or "—")
+        elif sender.get("is_bot"):
+            who = "сообщения бота"
+        else:
+            who = "сообщения хозяина"
+        if qtext:
+            out.append(f"[Ответ в Telegram на выделенный фрагмент {who}:]")
+            out.append("> " + qtext.replace("\n", "\n> "))
+            if rtext and rtext != qtext:
+                head = rtext[:240].replace("\n", " ")
+                tail = "…" if len(rtext) > 240 else ""
+                out.append("[то сообщение начинается: «" + head + tail + "»]")
+        else:
+            cut = rtext[:900] + ("…" if len(rtext) > 900 else "")
+            out.append(f"[Ответ в Telegram на {who}:]")
+            out.append("> " + cut.replace("\n", "\n> "))
+    out.append("—")
+    return "\n".join(out) + "\n"
+
+
 def handle_message(msg):
     chat = msg.get("chat") or {}
     if chat.get("type") not in ("supergroup", "group"):
@@ -691,8 +773,10 @@ def handle_message(msg):
         return
     if not text:
         text = "Посмотри вложение."
+    # на что ответ (reply/цитата) — в текст промпта: иначе сессия не знает, к чему относилась реплика
+    context = reply_context(msg)
     try:
-        send_prompt(sid, text, files or None)
+        send_prompt(sid, context + text, files or None)
     except Exception as e:  # noqa: BLE001
         log(f"prompt → {sid}: {e}")
         return reply(chat["id"], thread, f"Could not pass it to the session: {e}")

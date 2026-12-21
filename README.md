@@ -21,11 +21,12 @@ Telegram topic «OCC Unlooping»                  OpenCode session
 | Session → topic | `plugin/` (OpenCode plugin) | listens to `session.text.ended`, posts the reply from the bot |
 | Topic → session | `daemon/tg_mirror.py` (launchd agent) | long-polls Bot API, posts your message as a prompt |
 
-- **Native formatting.** Replies go as Telegram *rich messages* (`sendRichMessage`, GitHub-flavored Markdown): tables, `$formulas$`, lists, quotes and code are rendered by Telegram itself, up to 32 768 characters per message. If Telegram rejects the markup, a fallback path sends HTML chunks and renders heavy formulas to PNG locally with matplotlib.
+- **Native formatting.** Replies go as Telegram *rich messages* (`sendRichMessage`, GitHub-flavored Markdown): tables, `$formulas$`, lists, quotes and code are rendered by Telegram itself, up to 32 768 characters per message. Dollars that are not formulas are escaped, so «~$4,55, остаток $6,72» stays text instead of turning into a formula. If Telegram rejects the markup, a fallback path sends HTML chunks and renders heavy formulas to PNG locally with matplotlib.
 - **Your messages stay yours.** When you write in Telegram, the bot does not repeat it. When you write in the desktop app, the bot shows your prompt in the topic as «💬 You», so it is clear whose line it is.
 - **Permissions from the phone.** When a session asks for a permission, the topic gets a message with **Allow / Always / Deny** buttons.
 - **Seen + typing.** The bot reacts 👀 to your message the moment it is accepted and shows «typing…» while the session works.
 - **Photos, files and voice.** Photos and files go to the session as attachments. Voice notes are transcribed locally with `mlx-whisper` and sent as text.
+- **Replies and quotes travel with the message.** If you reply to a message in the topic (or quote a fragment of it), the prompt starts with what you are answering: the quoted fragment, or the beginning of that message, and whose it was — the bot's or yours. Rich messages from the bot are flattened to text for this.
 - **Voice replies.** The bot can answer with voice notes too: `/voice on` in a topic sends every reply there as a voice note as well, `/voice <text>` reads arbitrary text, `/voice` in reply to a bot message reads that message. The default voice is a neutral synthetic one shipped with the repository; a user can switch to their own with `/voice setup` by recording 5–7 seconds. Synthesis is local: Qwen3-TTS via `mlx-audio`, or the built-in macOS `say` voice.
 - **Failure notice.** If a session dies with an error, the topic gets the error instead of silence.
 
