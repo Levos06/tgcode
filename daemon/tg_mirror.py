@@ -634,7 +634,10 @@ def _rich_inline(items):
                 out.append("$" + str(it.get("expression") or "") + "$")
             elif it.get("text") is not None:
                 x = it["text"]
-                s = _rich_inline(x) if isinstance(x, list) else str(x)
+                if isinstance(x, (list, dict)):
+                    s = _rich_inline(x if isinstance(x, list) else [x])
+                else:
+                    s = str(x)
                 url = it.get("url")
                 if url and url not in (s, s + "/"):
                     s = f"{s} ({url})"
@@ -716,7 +719,8 @@ def reply_context(msg):
     if r.get("forum_topic_created") or r.get("general_forum_topic_created"):
         r = {}                                   # ответ на «корень» топика — не ответ на сообщение
     q = msg.get("quote") or info.get("quote") or {}
-    qtext = (q.get("text") or "").strip()
+    # Цитата из «богатого» сообщения бота лежит не в text, а в rich_texts (Bot API: «Quotes from rich messages»)
+    qtext = (q.get("text") or "").strip() or _rich_inline(q.get("rich_texts")).strip()
     rtext = plain_text_of(r)
     ext = msg.get("external_reply") or {}
     etext = ((ext.get("text") or ext.get("title") or "").strip()) if isinstance(ext, dict) else ""
