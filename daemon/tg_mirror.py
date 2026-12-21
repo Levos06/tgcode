@@ -622,6 +622,58 @@ def is_owner(user):
     return False
 
 
+def _rich_inline(items):
+    """Внутренности абзаца rich-сообщения → строка: строки, жирный/курсив/код/ссылки, формулы."""
+    out = []
+    for it in items or []:
+        if isinstance(it, str):
+            out.append(it)
+        elif isinstance(it, dict):
+            kind = it.get("type")
+            if kind == "mathematical_expression":
+                out.append("$" + str(it.get("expression") or "") + "$")
+            elif it.get("text") is not None:
+                x = it["text"]
+                s = _rich_inline(x) if isinstance(x, list) else str(x)
+                url = it.get("url")
+                if url and url not in (s, s + "/"):
+                    s = f"{s} ({url})"
+                out.append(s)
+            elif it.get("children"):
+                out.append(_rich_inline(it["children"]))
+            elif it.get("blocks"):
+                out.append(_rich_blocks(it["blocks"]))
+            elif it.get("custom_emoji_id") or it.get("emoji"):
+                out.append(str(it.get("emoji") or "‌"))
+        elif it is not None:
+            out.append(str(it))
+    return "".join(out)
+
+
+def _rich_blocks(blocks):
+    """Блоки rich-сообщения → текст: абзацы, цитаты, списки, код, таблицы."""
+    out = []
+    for b in blocks or []:
+        if not isinstance(b, dict):
+            continue
+        kind = b.get("type")
+        if kind == "table":
+            for row in b.get("cells") or []:
+                cells = [str((c.get("text") if isinstance(c, dict) else c) or "") for c in (row or [])]
+                out.append(" | ".join(cells) + "\n")
+        elif kind == "list":
+            for item in b.get("items") or []:
+                out.append(str((item or {}).get("label") or "•") + " " + _rich_blocks((item or {}).get("blocks")).strip() + "\n")
+        elif b.get("blocks"):
+            out.append(_rich_blocks(b["blocks"]))
+        elif b.get("text") is not None:
+            x = b["text"]
+            out.append((x + "\n") if isinstance(x, str) else (_rich_inline(x) + "\n"))
+        elif kind == "heading":
+            out.append("\n")
+    return "".join(out)
+
+
 def plain_text_of(m):
     """Текст сообщения любым способом: text, rich_message (блоки бота), подпись, иначе описание медиа."""
     if not m:
@@ -633,19 +685,7 @@ def plain_text_of(m):
     t = (rich.get("text") or "").strip()
     if t:
         return t
-    parts = []
-    for b in rich.get("blocks") or []:
-        x = b.get("text")
-        if isinstance(x, str):
-            parts.append(x)
-        elif isinstance(x, list):
-            for it in x:
-                if isinstance(it, str):
-                    parts.append(it)
-                elif isinstance(it, dict) and it.get("type") == "mathematical_expression":
-                    parts.append("$" + str(it.get("expression") or "") + "$")
-        parts.append("\n")
-    t = "".join(parts).strip()
+    t = _rich_blocks(rich.get("blocks")).strip()
     if t:
         return t
     t = (m.get("caption") or "").strip()
@@ -666,6 +706,13 @@ def reply_context(msg):
     (quote) или начало того сообщения; кто его автор — бот или сам Лев."""
     r = msg.get("reply_to_message") or {}
     info = msg.get("reply_to") or {}
+    if msg.get("quote") or info or r:
+        # журнал сырых полей ответа: структура у Telegram меняется, а проверить с телефона могу не я
+        dbg = {k: msg.get(k) for k in ("quote", "reply_to") if msg.get(k) is not None}
+        dbg["reply_to_message_keys"] = sorted(k for k in r.keys() if k not in ("text", "caption", "rich_message"))
+        dbg["reply_to_message_quote"] = r.get("quote")
+        dbg["has_text"] = bool(r.get("text")), bool(r.get("rich_message"))
+        log("reply fields: " + json.dumps(dbg, ensure_ascii=False)[:700])
     if r.get("forum_topic_created") or r.get("general_forum_topic_created"):
         r = {}                                   # ответ на «корень» топика — не ответ на сообщение
     q = msg.get("quote") or info.get("quote") or {}
