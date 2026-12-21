@@ -628,6 +628,8 @@ def _rich_inline(items):
     for it in items or []:
         if isinstance(it, str):
             out.append(it)
+        elif isinstance(it, list):          # rich_texts — список цитат, каждая — список частей
+            out.append(_rich_inline(it))
         elif isinstance(it, dict):
             kind = it.get("type")
             if kind == "mathematical_expression":
