@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, unlinkSyn
 import { homedir, tmpdir } from "node:os"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
-import { mdToTg, protectDollars } from "./md.js"
+import { mdToTg, protectDollars, fixTables } from "./md.js"
 
 const HERE = fileURLToPath(new URL(".", import.meta.url))
 const PYTHON = "/usr/bin/python3"
@@ -148,7 +148,7 @@ export default {
       //    Доллары-не-формулы экранируются: Telegram иначе склеит «$4,55, остаток $6,72» в формулу.
       if (!item.from && item.text.length <= 32000) {
         if (await tg("sendRichMessage", {
-          chat_id: config().chat_id, message_thread_id: topic, rich_message: { markdown: protectDollars(item.text) },
+          chat_id: config().chat_id, message_thread_id: topic, rich_message: { markdown: fixTables(protectDollars(item.text)) },
         })) return true
         item.from = 0        // разметку не приняли — идём запасным путём с начала
       }

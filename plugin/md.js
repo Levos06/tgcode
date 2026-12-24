@@ -111,6 +111,36 @@ export function protectDollars(md) {
   return md.split(/(```[\s\S]*?(?:```|$)|`[^`\n]+`)/g).map((p, i) => (i % 2 ? p : fix(p))).join("")
 }
 
+// ── таблицы в нативном rich-сообщении ──────────────────────────────────────────
+// Telegram собирает таблицу в блок только после пустой строки. Если модель написала
+// таблицу сразу за абзацем, строки прилипают к нему сплошным текстом («| группа | роль |»
+// в одну строку — 24.12), а после пункта списка таблица вовсе прячется внутрь пункта.
+// Перед строкой-заголовком таблицы без пустой строки ставим её. Код и цитаты не трогаем.
+const isDelim = (s) => {
+  const t = s.trim()
+  if (!/\|/.test(t) || !/-{3,}/.test(t) || /[^|:\-\s]/.test(t)) return false
+  if (/^\|/.test(t) && /\|$/.test(t)) return true              // |---|---|  или  |---|
+  return /^:?-+:?\s*(\|\s*:?-+:?\s*)+$/.test(t)               // --- | --- | ---
+}
+const isRow = (s) => /^\s*\|.*\|\s*$/.test(s) || /^\s*[^|\n]+\s*\|\s*[^|\n]+\|/.test(s)
+
+export function fixTables(md) {
+  const lines = md.replace(/\r/g, "").split("\n")
+  const out = []
+  let fence = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^\s*```/.test(line)) fence = !fence
+    const header = !fence && i + 1 < lines.length && line.includes("|") && !isDelim(line) && isDelim(lines[i + 1])
+    if (header) {
+      const prev = out[out.length - 1]
+      if (prev !== undefined && prev.trim() !== "" && !isRow(prev) && !/^\s*>/.test(prev)) out.push("")
+    }
+    out.push(line)
+  }
+  return out.join("\n")
+}
+
 // ── таблица: колонки выравниваются по ширине, моноширинным блоком ───────────────
 function tableHtml(rows) {
   const grid = rows
