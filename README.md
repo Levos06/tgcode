@@ -77,7 +77,8 @@ Nothing sensitive lives in the repository. All secrets are read at runtime:
 | OpenCode server password | env `OPENCODE_PASSWORD`, or `~/.config/opencode/service.json` |
 | OpenCode server URL | env `OPENCODE_SERVER` (default `http://127.0.0.1:49374`) |
 | State directory | env `TGCODE_HOME` (default `~/.config/tgcode`) |
-| Whisper | env `TGCODE_WHISPER_PYTHON`, `TGCODE_WHISPER_MODEL` (default `mlx-community/whisper-large-v3-turbo`), `TGCODE_WHISPER_LANGUAGE` (default `ru`) |
+| Whisper (fallback) | env `TGCODE_WHISPER_PYTHON`, `TGCODE_WHISPER_MODEL` (default `mlx-community/whisper-large-v3-turbo`), `TGCODE_WHISPER_LANGUAGE` (default `ru`) |
+| Speech-to-text | `config.json` → `stt`: `engine` (`auto`, `openrouter`, `qwen3-asr`, `whisper`), `python`, `model` (default `mlx-community/Qwen3-ASR-1.7B-8bit`), `language`, `hotwords` (list), `api` {`key_file` (default `~/.config/tgcode/openrouter.key`), `model` (default `openai/gpt-transcribe`), `url`}. Env overrides: `TGCODE_STT_ENGINE`, `TGCODE_STT_PYTHON`, `TGCODE_STT_MODEL`, `TGCODE_STT_KEY_FILE`, `TGCODE_STT_API_MODEL`, `TGCODE_STT_API_URL` |
 
 State in `TGCODE_HOME`: `config.json` (chat and owner id), `topics.json` (session ↔ topic), `injected.json`, `permissions.json`, `inbox/` (received files), `daemon.log`.
 
@@ -90,13 +91,15 @@ python3 -m venv ~/.venvs/tgcode && ~/.venvs/tgcode/bin/pip install mlx-audio mlx
 `mlx-audio` brings Qwen3-ASR (about 2 GB, downloaded on first use). On Russian voice notes `whisper-large-v3-turbo` drops punctuation in roughly a third of messages; Qwen3-ASR keeps it and is 30× faster than real time on an M-series Mac. Put your own vocabulary in `stt.hotwords`:
 ```json
 "stt": {
-  "engine": "qwen3-asr",
+  "engine": "auto",
   "python": "~/.venvs/tgcode/bin/python",
   "model": "mlx-community/Qwen3-ASR-1.7B-8bit",
   "language": "Russian",
-  "hotwords": ["OpenCode", "Telegram", "pretain", "midtrain"]
+  "hotwords": ["OpenCode", "Telegram", "pretrain", "midtrain"]
 }
 ```
+
+To use the API first, put an OpenRouter key into `~/.config/tgcode/openrouter.key` (mode 600) — nothing else to configure. `openai/gpt-transcribe` costs about $0.005 per minute of audio and answers in ~2 s; `stt.api.prompt` overrides the context prompt that is otherwise built from the hotwords.
 
 For voice replies, no setup is needed: the default is a neutral **synthetic voice bundled in the repository** (`tts/voices/default.wav`). To read in the user's own voice, the bot asks for a 5–7 second voice note (`/voice setup`), transcribes it locally and uses it as the cloning reference — nothing is uploaded anywhere.
 
