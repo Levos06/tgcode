@@ -25,7 +25,7 @@ Telegram topic «OCC Unlooping»                  OpenCode session
 - **Your messages stay yours.** When you write in Telegram, the bot does not repeat it. When you write in the desktop app, the bot shows your prompt in the topic as «💬 You», so it is clear whose line it is.
 - **Permissions from the phone.** When a session asks for a permission, the topic gets a message with **Allow / Always / Deny** buttons.
 - **Seen + typing.** The bot reacts 👀 to your message the moment it is accepted and shows «typing…» while the session works.
-- **Photos, files and voice.** Photos and files go to the session as attachments. Voice notes are transcribed locally with `mlx-whisper` and sent as text.
+- **Photos, files and voice.** Photos and files go to the session as attachments. Voice notes are transcribed locally and sent as text. The default recognizer is **Qwen3-ASR** via `mlx-audio`: it keeps commas, periods and capital letters and takes a list of *hotwords* — your names and terms. `mlx-whisper` is the fallback (and the default when `mlx-audio` is not installed).
 - **Replies and quotes travel with the message.** If you reply to a message in the topic (or quote a fragment of it), the prompt starts with what you are answering: the quoted fragment, or the beginning of that message, and whose it was — the bot's or yours. Rich messages from the bot are flattened to text for this.
 - **Voice replies.** The bot can answer with voice notes too: `/voice on` in a topic sends every reply there as a voice note as well, `/voice <text>` reads arbitrary text, `/voice` in reply to a bot message reads that message. The default voice is a neutral synthetic one shipped with the repository; a user can switch to their own with `/voice setup` by recording 5–7 seconds. Synthesis is local: Qwen3-TTS via `mlx-audio`, or the built-in macOS `say` voice.
 - **Failure notice.** If a session dies with an error, the topic gets the error instead of silence.
@@ -35,7 +35,7 @@ Telegram topic «OCC Unlooping»                  OpenCode session
 - OpenCode V2 with the background service (`opencode service status`) — the daemon talks to it over `http://127.0.0.1:49374`.
 - macOS or Linux with Python 3.9+ (the daemon is stdlib-only) and Node/Bun, which OpenCode already uses for plugins.
 - A Telegram bot (@BotFather) and a **supergroup with topics enabled**, where the bot is an **administrator with “Manage topics”**.
-- Optional: `mlx-whisper` + `ffmpeg` for voice notes, `matplotlib` for the formula fallback.
+- Optional: `mlx-audio` (Qwen3-ASR) or `mlx-whisper`, plus `ffmpeg`, for voice notes; `matplotlib` for the formula fallback.
 
 ## Install
 
@@ -84,7 +84,19 @@ State in `TGCODE_HOME`: `config.json` (chat and owner id), `topics.json` (sessio
 For voice notes:
 
 ```bash
-python3 -m venv ~/.venvs/tgcode && ~/.venvs/tgcode/bin/pip install mlx-whisper   # Apple Silicon
+python3 -m venv ~/.venvs/tgcode && ~/.venvs/tgcode/bin/pip install mlx-audio mlx-whisper   # Apple Silicon
+```
+
+`mlx-audio` brings Qwen3-ASR (about 2 GB, downloaded on first use). On Russian voice notes `whisper-large-v3-turbo` drops punctuation in roughly a third of messages; Qwen3-ASR keeps it and is 30× faster than real time on an M-series Mac. Put your own vocabulary in `stt.hotwords`:
+
+```json
+"stt": {
+  "engine": "qwen3-asr",
+  "python": "~/.venvs/tgcode/bin/python",
+  "model": "mlx-community/Qwen3-ASR-1.7B-8bit",
+  "language": "Russian",
+  "hotwords": ["OpenCode", "Telegram", "pretain", "midtrain"]
+}
 ```
 
 For voice replies, no setup is needed: the default is a neutral **synthetic voice bundled in the repository** (`tts/voices/default.wav`). To read in the user's own voice, the bot asks for a 5–7 second voice note (`/voice setup`), transcribes it locally and uses it as the cloning reference — nothing is uploaded anywhere.
@@ -112,7 +124,7 @@ Code blocks, tables and formulas are not read aloud, only the prose, up to 1200 
 | `createForumTopic: not enough rights` | make the bot an administrator with *Manage topics*; it finishes the setup on its own |
 | Replies do not arrive | OpenCode server log, lines `[tg-mirror]`; is the group bound (`config.json`)? |
 | Messages do not reach the session | `tail ~/.config/tgcode/daemon.log`; `launchctl list \| grep tgcode` |
-| Voice is not transcribed | `~/.venvs/tgcode/bin/python` with `mlx_whisper`, and `ffmpeg` on PATH |
+| Voice is not transcribed | `ffmpeg` on PATH, and `stt.python` (default `~/.venvs/tgcode/bin/python`) with `mlx_audio` or `mlx_whisper`; the chosen engine is logged in `daemon.log` as `голосовое: qwen3-asr …` or `… whisper …` |
 
 ## License
 

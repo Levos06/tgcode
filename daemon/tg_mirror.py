@@ -42,6 +42,11 @@ CFG, TOPICS, INJ, PERMS, OFFSET, SETUP = (
     STATE / f"{n}.json"
     for n in ("config", "topics", "injected", "permissions", "offset", "voice_setup")
 )
+# Маршруты клиентских чатов - УДАЛЕНЫ 18.12.2026: скоуп зеркала - только
+# топики ↔ сессии. Клиентские и коллегиальные чаты доставляет push-хвост
+# шлюза (tg_gateway.py + push.json), по решению Льва: «две программы,
+# две разные функции».
+
 LOG = STATE / "daemon.log"
 SERVER = os.environ.get("OPENCODE_SERVER", "http://127.0.0.1:49374").rstrip("/")
 TOKEN_FILES = [
@@ -53,6 +58,14 @@ WHISPER = {
     "model": os.environ.get("TGCODE_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo"),
     "language": os.environ.get("TGCODE_WHISPER_LANGUAGE", "ru"),
 }
+# Расшифровка получше: Qwen3-ASR через mlx-audio. Whisper_large-v3-turbo на русском
+# теряет пунктуацию (25.12: 9 голосовых из 32 приехали без единой запятой и заглавных),
+# Qwen3-ASR ставит знаки всегда и умеет «горячие слова» — словарь хозяина.
+QWEN_ASR = {
+    "python": os.path.expanduser(os.environ.get("TGCODE_STT_PYTHON") or str(HOME / ".venvs/tgcode/bin/python")),
+    "model": os.environ.get("TGCODE_STT_MODEL", "mlx-community/Qwen3-ASR-1.7B-8bit"),
+}
+_QWEN_OK = None
 LABEL = {"once": "✅ разрешено (один раз)", "always": "✅ разрешено всегда", "reject": "⛔ отклонено"}
 COMMANDS = [
     {"command": "new", "description": "New session + topic"},
@@ -487,29 +500,98 @@ def download(file_id, name):
     return dest
 
 
+def stt_settings():
+    """Настройки расшифровки: config.json → stt {engine, python, model, hotwords, language}; env поверх."""
+    st = load(CFG, {}).get("stt") or {}
+    return {
+        "engine": os.environ.get("TGCODE_STT_ENGINE") or st.get("engine") or "auto",
+        "python": os.path.expanduser(os.environ.get("TGCODE_STT_PYTHON") or st.get("python") or QWEN_ASR["python"]),
+        "model": os.environ.get("TGCODE_STT_MODEL") or st.get("model") or QWEN_ASR["model"],
+        "hotwords": [str(x) for x in (st.get("hotwords") or [])][:60],
+        "language": st.get("language") or "Russian",
+    }
+
+
+def qwen_available(py):
+    """Есть ли в этом окружении mlx-audio с Qwen3-ASR (проверяется один раз за запуск)."""
+    global _QWEN_OK
+    if _QWEN_OK is None:
+        if not os.path.exists(py):
+            _QWEN_OK = False
+        else:
+            try:
+                r = subprocess.run([py, "-c", "import mlx_audio.stt.models.qwen3_asr"], capture_output=True, text=True, timeout=120)
+                _QWEN_OK = r.returncode == 0
+            except subprocess.SubprocessError:
+                _QWEN_OK = False
+        if not _QWEN_OK:
+            log("расшифровка: mlx-audio с Qwen3-ASR не найден — остаюсь на mlx-whisper "
+                "(pip install mlx-audio в окружении stt.python)")
+    return _QWEN_OK
+
+
+def transcribe_qwen(wav, st):
+    code = (
+        "import json,sys;import mlx_audio.stt as stt;"
+        "m=stt.load(sys.argv[1]);kw={};lang=sys.argv[2];"
+        "kw.update({'language':lang} if lang and lang!='-' else {});"
+        "hot=json.loads(sys.argv[3]);kw.update({'hotwords':hot} if hot else {});"
+        "r=m.generate(sys.argv[4],**kw);t=r.text if hasattr(r,'text') else str(r);"
+        "print(json.dumps(t,ensure_ascii=False))"
+    )
+    r = subprocess.run(
+        [st["python"], "-c", code, st["model"], st["language"], json.dumps(st["hotwords"], ensure_ascii=False), str(wav)],
+        capture_output=True, text=True, timeout=900,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("qwen3-asr: " + r.stderr.strip()[-300:])
+    text = json.loads(r.stdout.strip().splitlines()[-1]).strip()
+    return text or None
+
+
 def transcribe(path):
-    """Голосовое → текст (локальный mlx-whisper). Возвращает текст или None."""
+    """Голосовое → текст. Основная модель — Qwen3-ASR (mlx-audio): пунктуация, заглавные, горячие слова;
+    запасная — mlx-whisper. Возвращает текст или None."""
+    st = stt_settings()
     py = WHISPER["python"]
     ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-    if not os.path.exists(py) or not os.path.exists(ffmpeg):
-        log("голосовое: нет mlx-whisper или ffmpeg — установи: python3 -m venv ~/.venvs/tgcode "
-            "&& ~/.venvs/tgcode/bin/pip install mlx-whisper")
+    use_qwen = st["engine"] in ("auto", "qwen3-asr") and qwen_available(st["python"])
+    if (not use_qwen and not os.path.exists(py)) or not os.path.exists(ffmpeg):
+        log("голосовое: нет распознавателя или ffmpeg — установи mlx-audio (или mlx-whisper) и ffmpeg")
         return None
     wav = path.with_name(path.stem + ".16k.wav")   # отдельное имя: на входе бывает уже .wav
+    text, used = None, None
+    t0 = time.time()
     try:
         subprocess.run(
             [ffmpeg, "-y", "-loglevel", "error", "-i", str(path), "-ar", "16000", "-ac", "1", str(wav)],
             check=True, timeout=180,
         )
-        code = (
-            "import json,sys,mlx_whisper;"
-            "r=mlx_whisper.transcribe(sys.argv[1],path_or_hf_repo=sys.argv[2],language=sys.argv[3]);"
-            "print(json.dumps(r['text'],ensure_ascii=False))"
-        )
-        r = subprocess.run(
-            [py, "-c", code, str(wav), WHISPER["model"], WHISPER["language"]],
-            capture_output=True, text=True, timeout=900,
-        )
+        if use_qwen:
+            try:
+                text, used = transcribe_qwen(wav, st), "qwen3-asr"
+            except (RuntimeError, ValueError, subprocess.SubprocessError) as e:  # noqa: BLE001
+                log(f"голосовое: {e} — перехожу на whisper")
+        if not text and os.path.exists(py):
+            code = (
+                "import json,sys,mlx_whisper;"
+                "r=mlx_whisper.transcribe(sys.argv[1],path_or_hf_repo=sys.argv[2],language=sys.argv[3],"
+                "initial_prompt=sys.argv[4],condition_on_previous_text=False);"
+                "print(json.dumps(r['text'],ensure_ascii=False))"
+            )
+            r = subprocess.run(
+                [py, "-c", code, str(wav), WHISPER["model"], WHISPER["language"],
+                 "Расшифровка голосового сообщения: с запятыми, точками и заглавными буквами."],
+                capture_output=True, text=True, timeout=900,
+            )
+            if r.returncode != 0:
+                log(f"голосовое: whisper не справился: {r.stderr.strip()[-300:]}")
+            else:
+                try:
+                    text = json.loads(r.stdout.strip().splitlines()[-1]).strip() or None
+                    used = used or "whisper"
+                except (ValueError, IndexError):
+                    text = None
     except subprocess.SubprocessError as e:
         log(f"голосовое: {e}")
         return None
@@ -518,13 +600,9 @@ def transcribe(path):
             wav.unlink()
         except OSError:
             pass
-    if r.returncode != 0:
-        log(f"голосовое: whisper не справился: {r.stderr.strip()[-300:]}")
-        return None
-    try:
-        return json.loads(r.stdout.strip().splitlines()[-1]).strip() or None
-    except (ValueError, IndexError):
-        return None
+    if text:
+        log(f"голосовое: {used}, {len(text)} знаков, {time.time() - t0:.1f} с")
+    return text
 
 
 # ── команды ────────────────────────────────────────────────────────────────────
