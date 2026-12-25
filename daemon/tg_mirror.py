@@ -501,15 +501,62 @@ def download(file_id, name):
 
 
 def stt_settings():
-    """Настройки расшифровки: config.json → stt {engine, python, model, hotwords, language}; env поверх."""
+    """Настройки расшифровки: config.json → stt {engine, python, model, hotwords, language, api}; env поверх.
+    engine: auto (OpenRouter → Qwen3-ASR → whisper), openrouter, qwen3-asr, whisper."""
     st = load(CFG, {}).get("stt") or {}
+    api = st.get("api") or {}
+    key_file = os.path.expanduser(os.environ.get("TGCODE_STT_KEY_FILE") or api.get("key_file") or str(STATE / "openrouter.key"))
     return {
         "engine": os.environ.get("TGCODE_STT_ENGINE") or st.get("engine") or "auto",
         "python": os.path.expanduser(os.environ.get("TGCODE_STT_PYTHON") or st.get("python") or QWEN_ASR["python"]),
         "model": os.environ.get("TGCODE_STT_MODEL") or st.get("model") or QWEN_ASR["model"],
         "hotwords": [str(x) for x in (st.get("hotwords") or [])][:60],
         "language": st.get("language") or "Russian",
+        "api": {
+            "key_file": key_file,
+            "model": os.environ.get("TGCODE_STT_API_MODEL") or api.get("model") or "openai/gpt-transcribe",
+            "url": os.environ.get("TGCODE_STT_API_URL") or api.get("url") or "https://openrouter.ai/api/v1/audio/transcriptions",
+            "language": api.get("language") or "ru",
+            "prompt": api.get("prompt"),
+            "timeout": float(api.get("timeout") or 90),
+        } if os.path.exists(key_file) else None,
     }
+
+
+def transcribe_api(path, st):
+    """Голосовое → текст через OpenRouter. Ключ читается из файла и нигде не печатается.
+    25.12 на 32 реальных голосовых openai/gpt-transcribe оказался точнее всех: пунктуация всегда,
+    71 из 72 терминов узнал, ~$0.005 за минуту аудио."""
+    api = st.get("api") or {}
+    try:
+        key = open(api["key_file"]).read().strip()
+    except (OSError, KeyError):
+        return None
+    fmt = path.suffix.lstrip(".").lower() or "ogg"
+    body = {"model": api["model"], "language": api["language"],
+            "input_audio": {"data": base64.b64encode(path.read_bytes()).decode(), "format": fmt}}
+    if st["hotwords"]:
+        body["prompt"] = api.get("prompt") or ("Разговор с ИИ-ассистентом о работе. Слова, которые встречаются: " + ", ".join(st["hotwords"]) + ".")
+    req = urllib.request.Request(
+        api["url"], data=json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=api.get("timeout", 90)) as r:
+            js = json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            err = json.loads(e.read()).get("error") or {}
+            detail = str(err.get("message") or err)[:200]
+        except (ValueError, AttributeError):  # noqa: BLE001
+            pass
+        raise RuntimeError(f"openrouter {e.code}: {detail}") from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError(f"openrouter: {e}") from None
+    text = (js.get("text") or "").strip()
+    cost = (js.get("usage") or {}).get("cost")
+    return text or None, cost
 
 
 def qwen_available(py):
@@ -550,51 +597,60 @@ def transcribe_qwen(wav, st):
 
 
 def transcribe(path):
-    """Голосовое → текст. Основная модель — Qwen3-ASR (mlx-audio): пунктуация, заглавные, горячие слова;
-    запасная — mlx-whisper. Возвращает текст или None."""
+    """Голосовое → текст. Порядок: OpenRouter (openai/gpt-transcribe) → Qwen3-ASR (mlx-audio, пунктуация и
+    горячие слова) → mlx-whisper. Каждый следующий включается, если предыдущий не ответил. Возвращает текст или None."""
     st = stt_settings()
     py = WHISPER["python"]
     ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-    use_qwen = st["engine"] in ("auto", "qwen3-asr") and qwen_available(st["python"])
-    if (not use_qwen and not os.path.exists(py)) or not os.path.exists(ffmpeg):
-        log("голосовое: нет распознавателя или ffmpeg — установи mlx-audio (или mlx-whisper) и ffmpeg")
+    order = []
+    if st["engine"] in ("auto", "openrouter") and st.get("api"):
+        order.append("openrouter")
+    if st["engine"] in ("auto", "openrouter", "qwen3-asr") and qwen_available(st["python"]):
+        order.append("qwen3-asr")
+    if st["engine"] in ("auto", "openrouter", "qwen3-asr", "whisper") and os.path.exists(py):
+        order.append("whisper")
+    if not order or not os.path.exists(ffmpeg):
+        log("голосовое: нечего использовать — нет ключа OpenRouter, mlx-audio, mlx-whisper или ffmpeg")
         return None
     wav = path.with_name(path.stem + ".16k.wav")   # отдельное имя: на входе бывает уже .wav
     text, used = None, None
     t0 = time.time()
     try:
-        subprocess.run(
-            [ffmpeg, "-y", "-loglevel", "error", "-i", str(path), "-ar", "16000", "-ac", "1", str(wav)],
-            check=True, timeout=180,
-        )
-        if use_qwen:
+        for k, engine in enumerate(order):
             try:
-                text, used = transcribe_qwen(wav, st), "qwen3-asr"
-            except (RuntimeError, ValueError, subprocess.SubprocessError) as e:  # noqa: BLE001
-                log(f"голосовое: {e} — перехожу на whisper")
-        if not text and os.path.exists(py):
-            code = (
-                "import json,sys,mlx_whisper;"
-                "r=mlx_whisper.transcribe(sys.argv[1],path_or_hf_repo=sys.argv[2],language=sys.argv[3],"
-                "initial_prompt=sys.argv[4],condition_on_previous_text=False);"
-                "print(json.dumps(r['text'],ensure_ascii=False))"
-            )
-            r = subprocess.run(
-                [py, "-c", code, str(wav), WHISPER["model"], WHISPER["language"],
-                 "Расшифровка голосового сообщения: с запятыми, точками и заглавными буквами."],
-                capture_output=True, text=True, timeout=900,
-            )
-            if r.returncode != 0:
-                log(f"голосовое: whisper не справился: {r.stderr.strip()[-300:]}")
-            else:
-                try:
-                    text = json.loads(r.stdout.strip().splitlines()[-1]).strip() or None
-                    used = used or "whisper"
-                except (ValueError, IndexError):
-                    text = None
-    except subprocess.SubprocessError as e:
-        log(f"голосовое: {e}")
-        return None
+                if engine == "openrouter":
+                    text, _cost = transcribe_api(path, st)
+                else:
+                    if not wav.exists():
+                        subprocess.run(
+                            [ffmpeg, "-y", "-loglevel", "error", "-i", str(path), "-ar", "16000", "-ac", "1", str(wav)],
+                            check=True, timeout=180,
+                        )
+                    if engine == "qwen3-asr":
+                        text = transcribe_qwen(wav, st)
+                    else:
+                        code = (
+                            "import json,sys,mlx_whisper;"
+                            "r=mlx_whisper.transcribe(sys.argv[1],path_or_hf_repo=sys.argv[2],language=sys.argv[3],"
+                            "initial_prompt=sys.argv[4],condition_on_previous_text=False);"
+                            "print(json.dumps(r['text'],ensure_ascii=False))"
+                        )
+                        r = subprocess.run(
+                            [py, "-c", code, str(wav), WHISPER["model"], WHISPER["language"],
+                             "Расшифровка голосового сообщения: с запятыми, точками и заглавными буквами."],
+                            capture_output=True, text=True, timeout=900,
+                        )
+                        if r.returncode != 0:
+                            raise RuntimeError("whisper: " + r.stderr.strip()[-300:])
+                        text = json.loads(r.stdout.strip().splitlines()[-1]).strip() or None
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:  # noqa: BLE001
+                log(f"голосовое: {engine} не ответил: {e}" + (f" — перехожу на {order[k + 1]}" if k + 1 < len(order) else ""))
+                text = None
+                continue
+            if text:
+                used = engine
+                break
+            log(f"голосовое: {engine} вернул пустой текст" + (f" — перехожу на {order[k + 1]}" if k + 1 < len(order) else ""))
     finally:
         try:
             wav.unlink()
