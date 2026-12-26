@@ -1092,8 +1092,15 @@ def main():
             ) as r:
                 body = json.load(r)
             tg_transport(True)
-        except (urllib.error.URLError, ValueError, OSError) as e:
-            tg_transport(isinstance(e, ValueError))
+        except ValueError:
+            tg_transport(True)       # ответ пришёл, но не JSON — транспорт в порядке
+            log(f"getUpdates: {e}")
+        except socket.timeout:
+            pass                     # «The read operation timed out»: долгий опрос без событий, не сбой
+        except (urllib.error.URLError, OSError) as e:
+            if isinstance(getattr(e, "reason", None), (socket.timeout, TimeoutError)):
+                continue
+            tg_transport(False)
             log(f"getUpdates: {e}")
             time.sleep(5)
             continue
