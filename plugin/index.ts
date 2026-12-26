@@ -2,10 +2,11 @@
 // Для каждой сессии — топик в супергруппе «OpenCode». Тексты ассистента
 // отправляет бот; промпты хозяина из десктопа шлёт тоже бот, помечая «💬 <owner_label>».
 // Промпты, пришедшие из самого Telegram, не дублируются.
+// Сессии, которые породили другие сессии (через opencode CLI), и сабагенты — без топика и без зеркала.
 // Обратное направление (топик → сессия) — демон daemon/tg_mirror.py.
 // Состояние: $TGCODE_HOME (по умолчанию ~/.config/tgcode)/{config,topics,injected,permissions}.json
 
-import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, unlinkSync, renameSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, unlinkSync, renameSync, openSync, readSync, closeSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -48,6 +49,43 @@ function token(): string {
 // делает то же самое через curl --resolve: соединение с прямым адресом, SNI и проверка
 // сертификата — по домену. Токен уходит curl через конфиг со stdin, а не в списке процессов.
 const PIN_FLAG = `${DIR}/pin_telegram_ip`
+// Дочерние сессии — порождены другими сессиями (не Львом): им топик не создаётся и они не зеркалятся,
+// как сабагенты. sid → { at, why, title }
+const CHILDREN = `${DIR}/children.json`
+// Журнал сервера OpenCode: CLI пишет туда строку «cli starting» с аргументами — до того, как идёт запрос
+const OC_LOG = process.env.TGCODE_OC_LOG || `${homedir()}/.local/share/opencode/log/opencode.log`
+
+// Чем дочерняя сессия отличается от созданной Львом. Сессия порождает другую через CLI из своей
+// shell-команды: «api post /api/session» (создать), «api post /api/session/<id>/prompt» (первый промпт),
+// «run …». В данных сессии отметки нет (parentID бывает только у сабагентов), но CLI пишет в журнале
+// сервера строку «cli starting» с аргументами — ДО запроса. Приложение и демон в CLI не ходят: у сессии,
+// созданной Львом, у момента рождения таких строк нет.
+// Окна: создание через CLI — ±3 с от рождения сессии; строка с её ID — от рождения до +60 с
+// (позже ID сессии появляется у сторожей «run --session <id>» — это не рождение, их не учитываем).
+// Возвращает причину («cli …») или null.
+export function cliBirth(sid: string, created: number, log: string = OC_LOG): string | null {
+  let text = ""
+  try {
+    const size = statSync(log).size, n = Math.min(size, 2_000_000)
+    const fd = openSync(log, "r"), buf = Buffer.alloc(n)
+    readSync(fd, buf, 0, n, size - n)
+    closeSync(fd)
+    text = buf.toString("utf8")
+    text = text.slice(text.indexOf("\n") + 1)          // первая строка могла разрезаться
+  } catch { return null }
+  for (const m of text.matchAll(/timestamp=(\S+) level=\w+ run=\w+ message="cli starting"[^\n]*?args=("(?:[^"\\]|\\.)*") role=(\w+)/g)) {
+    const dt = Date.parse(m[1]) - created
+    if (!(dt >= -3000 && dt <= 60_000)) continue
+    let args: string[] = []
+    try { args = JSON.parse(JSON.parse(m[2])) } catch { continue }
+    if (m[3] !== "cli") continue
+    const shape = "cli " + args.filter((a) => !a.startsWith("{")).slice(0, 3).join(" ").replace(/ses_\w+/g, "ses_<id>").slice(0, 90)
+    if (args.includes(sid) || args.some((a) => a.includes(`/session/${sid}`))) return shape
+    if (Math.abs(dt) <= 3000 && args[0] === "api" && args[1] === "post" && args[2] === "/api/session") return shape
+    if (Math.abs(dt) <= 3000 && args[0] === "run" && !args.includes("--session")) return shape
+  }
+  return null
+}
 function tgCurl(method: string, params: Any): Promise<Any> {
   return new Promise((resolve) => {
     const ip = String(load(PIN_FLAG, {}).ip || "")
@@ -140,6 +178,28 @@ export default {
       })
     }
 
+    // Дочерняя сессия или нет: решается один раз, когда у сессии ещё нет топика, и хранится в children.json.
+    // У сессии с готовым топиком решение не пересматривается — её мог создать Лев, а кормить сторож
+    // через «run --session <id>». Если сессия совсем молодая и следов CLI пока нет, смотрим ещё раз через 1,5 с.
+    function isChildKnown(sid: string): boolean { return !!load(CHILDREN, {})[sid] }
+    async function isChild(sid: string, info: Any): Promise<boolean> {
+      if (load(TOPICS, {})[sid]?.topic) return false
+      const now = Date.now(), v = verdict.get(sid)
+      if (v && (v.child || now < v.recheck)) return v.child
+      const created = info.time?.created ?? now
+      const why = cliBirth(sid, created)
+      if (why) {
+        const kids = load(CHILDREN, {})
+        kids[sid] = { at: now, why, title: info.title }
+        save(CHILDREN, kids)
+        verdict.set(sid, { child: true, recheck: 0 })
+        console.error(`[tgcode] дочерняя сессия — без топика: ${sid} (${why})`)
+        return true
+      }
+      verdict.set(sid, { child: false, recheck: now - created < 30_000 ? now + 1500 : Infinity })
+      return false
+    }
+
     // Ответ ассистента: Markdown → настоящий жирный/курсив/код в Telegram,
     // таблицы — ровной сеткой, сложные формулы — картинкой (matplotlib, локально).
     // Если Telegram не принял разметку — уходит простой текст, чтобы не терять сообщение.
@@ -177,6 +237,7 @@ export default {
     // тогда ответ попадает в очередь и повторяется, а не теряется (19.12: ответ,
     // готовый во время сбоя сети, пропадал безвозвратно).
     async function deliver(item: Any): Promise<boolean> {
+      if (isChildKnown(item.sid)) return true           // дочерней сессии — ничего; из очереди убираем
       const topic = await topicFor(item.sid, item.title)
       if (!topic) return false
       // 1) Нативное rich-сообщение: Telegram сам рисует таблицы, формулы ($…$ и $$…$$),
@@ -278,6 +339,7 @@ export default {
     let h = 5381
     for (const ch of String(here ?? "")) h = ((h << 5) + h + ch.charCodeAt(0)) | 0
     const OUTBOX_LOC = `${DIR}/outbox-${(h >>> 0).toString(16)}.json`
+    const verdict = new Map<string, { child: boolean; recheck: number }>()   // решение «дочерняя?» по сессии
     // какой промпт хозяина уже показан в топике («💬»): sid → id последнего показанного сообщения
     const ECHOED_LOC = `${DIR}/echoed-${(h >>> 0).toString(16)}.json`
     const seen = new Set<string>()
@@ -298,7 +360,8 @@ export default {
     }
 
     // Запрос разрешения → сообщение в топике с кнопками; нажатие обрабатывает демон.
-    async function askPermission(ev: Any, sid: string, title: string) {
+    // forceTopic — куда писать сессии без топика (дочерней): иначе её запрос висел бы без ответа.
+    async function askPermission(ev: Any, sid: string, title: string, forceTopic?: number) {
       const rid = ev.data?.id ?? ev.data?.requestID ?? ev.data?.request?.id
       if (!rid) return
       let req: Any = ev.data?.request
@@ -306,7 +369,7 @@ export default {
         try { req = await ctx.permission.get({ sessionID: sid, requestID: rid }) } catch { req = null }
       }
       if (!req) return
-      const topic = await topicFor(sid, title)
+      const topic = forceTopic ?? await topicFor(sid, title)
       if (!topic) return
       const key = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
       const perms = load(PERMS, {})
@@ -315,6 +378,7 @@ export default {
       save(PERMS, perms)
       const res = (req.resources ?? []).slice(0, 6).map((r: string) => esc(r.length > 300 ? r.slice(0, 300) + "…" : r))
       const text = `⚠️ <b>Жду разрешения</b>\n<code>${esc(String(req.action ?? ""))}</code>`
+        + (forceTopic ? `\nДочерняя сессия (без топика): <code>${esc(String(title ?? "").slice(0, 80))}</code>` : "")
         + (res.length ? `\n<blockquote expandable>${res.join("\n")}</blockquote>` : "")
         + (req.message ? `\n${esc(String(req.message).slice(0, 800))}` : "")
       await tg("sendMessage", {
@@ -346,6 +410,10 @@ export default {
           if (!sid) continue
           const info = await ctx.session.get({ sessionID: sid })
           if (!info || info.parentID) continue          // сабагентов не зеркалим
+          if (await isChild(sid, info)) {               // дочерние сессии (порождены сессиями) — тоже
+            if (ev.type === "permission.asked" && config().child_permissions !== false) await askPermission(ev, sid, info.title, 1)
+            continue
+          }
           if (ev.type === "session.text.delta" || ev.type === "session.step.started") {
             await typing(sid)
             continue

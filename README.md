@@ -24,6 +24,7 @@ Telegram topic «OCC Unlooping»                  OpenCode session
 - **Native formatting.** Replies go as Telegram *rich messages* (`sendRichMessage`, GitHub-flavored Markdown): tables, `$formulas$`, lists, quotes and code are rendered by Telegram itself, up to 32 768 characters per message. Dollars that are not formulas are escaped, so «~$4,55, остаток $6,72» stays text instead of turning into a formula. If Telegram rejects the markup, a fallback path sends HTML chunks and renders heavy formulas to PNG locally with matplotlib.
 - **Your messages stay yours.** When you write in Telegram, the bot does not repeat it. When you write in the desktop app, the bot shows your prompt in the topic as «💬 You», so it is clear whose line it is.
 - **Permissions from the phone.** When a session asks for a permission, the topic gets a message with **Allow / Always / Deny** buttons.
+- **Only your own sessions get topics.** A session started by another session (through the `opencode` CLI: `api post /api/session …`, `run …`) is not mirrored and gets no topic, like a subagent. The plugin tells it by the `cli starting` line the CLI writes to the OpenCode server log right before the request; a session you start in the app has no such line at birth. A permission request from such a session goes to the General topic so it never hangs unnoticed (`child_permissions: false` in `config.json` turns this off). `/topic <n>` adds a topic by hand.
 - **Seen + typing.** The bot reacts 👀 to your message the moment it is accepted and shows «typing…» while the session works.
 - **Photos, files and voice.** Photos and files go to the session as attachments. Voice notes are transcribed and sent as text. The chain is: `openai/gpt-transcribe` through OpenRouter when a key file is present (the most accurate on a 32-note Russian test: punctuation everywhere, 71 of 72 domain terms), then local **Qwen3-ASR** via `mlx-audio` (punctuation, capital letters, a *hotwords* list), then `mlx-whisper`. Each step only runs if the previous one did not answer. Audio leaves the machine only in the first step — delete the key file to stay fully local.
 - **Replies and quotes travel with the message.** If you reply to a message in the topic (or quote a fragment of it), the prompt starts with what you are answering: the quoted fragment, or the beginning of that message, and whose it was — the bot's or yours. Rich messages from the bot are flattened to text for this.
@@ -76,11 +77,12 @@ Nothing sensitive lives in the repository. All secrets are read at runtime:
 | Bot token | env `TGCODE_BOT_TOKEN`, or a `TG_TOKEN=` line in `$TGCODE_TOKEN_FILE`, `~/.config/tgcode/bot.env` |
 | OpenCode server password | env `OPENCODE_PASSWORD`, or `~/.config/opencode/service.json` |
 | OpenCode server URL | env `OPENCODE_SERVER` (default `http://127.0.0.1:49374`) |
+| OpenCode server log (to recognise sessions started by other sessions) | env `TGCODE_OC_LOG` (default `~/.local/share/opencode/log/opencode.log`); `config.json` → `child_permissions` (default `true`: their permission requests go to the General topic) |
 | State directory | env `TGCODE_HOME` (default `~/.config/tgcode`) |
 | Whisper (fallback) | env `TGCODE_WHISPER_PYTHON`, `TGCODE_WHISPER_MODEL` (default `mlx-community/whisper-large-v3-turbo`), `TGCODE_WHISPER_LANGUAGE` (default `ru`) |
 | Speech-to-text | `config.json` → `stt`: `engine` (`auto`, `openrouter`, `qwen3-asr`, `whisper`), `python`, `model` (default `mlx-community/Qwen3-ASR-1.7B-8bit`), `language`, `hotwords` (list), `api` {`key_file` (default `~/.config/tgcode/openrouter.key`), `model` (default `openai/gpt-transcribe`), `url`}. Env overrides: `TGCODE_STT_ENGINE`, `TGCODE_STT_PYTHON`, `TGCODE_STT_MODEL`, `TGCODE_STT_KEY_FILE`, `TGCODE_STT_API_MODEL`, `TGCODE_STT_API_URL` |
 
-State in `TGCODE_HOME`: `config.json` (chat and owner id), `topics.json` (session ↔ topic), `injected.json`, `permissions.json`, `inbox/` (received files), `daemon.log`.
+State in `TGCODE_HOME`: `config.json` (chat and owner id), `topics.json` (session ↔ topic), `children.json` (sessions started by other sessions: no topic), `injected.json`, `permissions.json`, `inbox/` (received files), `daemon.log`.
 
 For voice notes:
 
