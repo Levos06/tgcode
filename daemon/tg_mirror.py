@@ -28,6 +28,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -132,6 +133,58 @@ def bot_token():
 LAST_ERROR = ""   # причина последней ошибки Bot API: "net: …" (сеть, повторить) или "api: …" (отказ Telegram)
 
 
+# ── транспорт Telegram: домен ↔ прямой IP ───────────────────────────────────────
+# 26.12: системный туннель (AmneziaVPN, fake-IP 198.18.x.x) резал соединение с api.telegram.org
+# по домену («EOF occurred in violation of protocol»), а по прямому IP Telegram отвечал за 0,2 с.
+# После двух сбоев подряд демон подставляет прямой адрес только для этого домена — SNI и проверка
+# сертификата остаются по домену; раз в полчаса пробует обычный путь снова. Плагин (другой процесс)
+# узнаёт о режиме по файлу pin_telegram_ip и делает так же через curl --resolve.
+TG_HOST = "api.telegram.org"
+TG_IPS = [x.strip() for x in os.environ.get("TGCODE_TELEGRAM_IPS", "149.154.167.220,149.154.166.110").split(",") if x.strip()]
+PIN = {"on": False, "ip": 0, "fails": 0, "probe_at": 0.0, "probing": False}
+PIN_FLAG = STATE / "pin_telegram_ip"
+_real_getaddrinfo = socket.getaddrinfo
+
+
+def install_transport():
+    def _getaddrinfo(host, *a, **kw):
+        if PIN["on"] and isinstance(host, str) and host.lower() == TG_HOST and TG_IPS:
+            host = TG_IPS[PIN["ip"] % len(TG_IPS)]
+        return _real_getaddrinfo(host, *a, **kw)
+    socket.getaddrinfo = _getaddrinfo
+
+
+def tg_before():
+    """Перед запросом к Telegram: пора ли пробовать обычный путь (раз в полчаса при прямом IP)."""
+    if PIN["on"] and not PIN["probing"] and time.time() - PIN["probe_at"] > 1800:
+        PIN["probing"] = True
+        PIN["on"] = False
+
+
+def tg_transport(ok):
+    """После запроса к Telegram: два сбоя подряд → прямой IP; при прямом IP сбой → следующий адрес."""
+    now = time.time()
+    if PIN["probing"]:
+        PIN["probing"], PIN["probe_at"] = False, now
+        if ok:
+            if PIN_FLAG.exists():
+                PIN_FLAG.unlink()
+            log("транспорт: Telegram снова доступен по домену — возвращаюсь к обычному пути")
+        else:
+            PIN["on"] = True
+        return
+    if not PIN["on"]:
+        PIN["fails"] = 0 if ok else PIN["fails"] + 1
+        if PIN["fails"] >= 2 and TG_IPS:
+            PIN.update(on=True, ip=0, fails=0, probe_at=now)
+            PIN_FLAG.write_text(json.dumps({"ip": TG_IPS[0], "since": now}))
+            log(f"транспорт: Telegram недоступен по домену — перехожу на прямой IP {TG_IPS[0]}")
+    elif not ok:
+        PIN["ip"] += 1
+        PIN["probe_at"] = now
+        log(f"транспорт: прямой IP не ответил — пробую {TG_IPS[PIN['ip'] % len(TG_IPS)]}")
+
+
 def tg(method, **params):
     """Bot API. Возвращает result или None; причина ошибки — в LAST_ERROR и в логе."""
     global LAST_ERROR
@@ -145,12 +198,15 @@ def tg(method, **params):
             continue
         payload[k] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
     data = urllib.parse.urlencode(payload).encode()
+    tg_before()
     try:
         with urllib.request.urlopen(
             "https://api.telegram.org/bot" + token + "/" + method, data=data, timeout=40
         ) as r:
             body = json.load(r)
+        tg_transport(True)
     except urllib.error.HTTPError as e:
+        tg_transport(True)          # сервер ответил — транспорт в порядке, ошибка на стороне API
         try:
             desc = json.load(e).get("description", "")
         except ValueError:
@@ -159,6 +215,7 @@ def tg(method, **params):
         log(f"tg {method}: {desc}")
         return None
     except (urllib.error.URLError, ValueError, OSError) as e:
+        tg_transport(isinstance(e, ValueError))   # ответ пришёл, но не JSON — транспорт тоже в порядке
         LAST_ERROR = "net: " + str(e)
         log(f"tg {method}: {e}")
         return None
@@ -490,11 +547,14 @@ def download(file_id, name):
     safe = re.sub(r"[^\w.\-]+", "_", name)[-80:] or "file"
     dest = INBOX / f"{int(time.time() * 1000)}_{safe}"
     try:
+        tg_before()
         with urllib.request.urlopen(
             "https://api.telegram.org/file/bot" + bot_token() + "/" + got["file_path"], timeout=120
         ) as r:
             dest.write_bytes(r.read())
+        tg_transport(True)
     except (urllib.error.URLError, OSError) as e:
+        tg_transport(False)
         log(f"download {name}: {e}")
         return None
     return dest
@@ -1016,6 +1076,7 @@ def handle_member(update):
 def main():
     if not bot_token():
         sys.exit("bot token not found")
+    install_transport()
     chat_id = load(CFG, {}).get("chat_id")
     log(f"start, group: {chat_id or 'not bound'}")
     if chat_id:
@@ -1023,13 +1084,16 @@ def main():
     offset = load(OFFSET, {}).get("offset")
     while True:
         params = {"timeout": 30, **({"offset": offset} if offset is not None else {})}
+        tg_before()
         try:
             with urllib.request.urlopen(
                 "https://api.telegram.org/bot" + bot_token() + "/getUpdates",
                 data=urllib.parse.urlencode(params).encode(), timeout=45,
             ) as r:
                 body = json.load(r)
+            tg_transport(True)
         except (urllib.error.URLError, ValueError, OSError) as e:
+            tg_transport(isinstance(e, ValueError))
             log(f"getUpdates: {e}")
             time.sleep(5)
             continue

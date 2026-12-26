@@ -43,6 +43,42 @@ function token(): string {
   }
   return ""
 }
+// Когда системный туннель режет api.telegram.org по домену (26.12: «EOF occurred in violation of
+// protocol»), демон переключается на прямой IP и пишет этот файл. Плагин — другой процесс —
+// делает то же самое через curl --resolve: соединение с прямым адресом, SNI и проверка
+// сертификата — по домену. Токен уходит curl через конфиг со stdin, а не в списке процессов.
+const PIN_FLAG = `${DIR}/pin_telegram_ip`
+function tgCurl(method: string, params: Any): Promise<Any> {
+  return new Promise((resolve) => {
+    const ip = String(load(PIN_FLAG, {}).ip || "")
+    const t = token()
+    if (!ip || !t) return resolve(null)
+    const cfg = [
+      `url = "https://api.telegram.org/bot${t}/${method}"`,
+      `resolve = "api.telegram.org:443:${ip}"`,
+      `header = "content-type: application/json"`,
+      `request = "POST"`,
+      `data = ${JSON.stringify(JSON.stringify(params))}`,
+      `max-time = 30`, `silent`, `show-error`,
+    ].join("\n") + "\n"
+    let out = "", err = ""
+    try {
+      const p = spawn("curl", ["--config", "-"], { stdio: ["pipe", "pipe", "pipe"] })
+      p.stdout.on("data", (d: Any) => (out += String(d)))
+      p.stderr.on("data", (d: Any) => (err += String(d)))
+      p.on("error", (e: Any) => { console.error(`[tgcode] curl ${method}: ${e}`); resolve(null) })
+      p.on("close", (code: number) => {
+        if (code !== 0) { console.error(`[tgcode] curl ${method} (${code}): ${err.slice(0, 200)}`); return resolve(null) }
+        try {
+          const j = JSON.parse(out)
+          if (!j.ok) console.error(`[tgcode] curl ${method}: ${j.description}`)
+          resolve(j.ok ? j.result : null)
+        } catch (e) { console.error(`[tgcode] curl ${method}: ${e}`); resolve(null) }
+      })
+      p.stdin.end(cfg)
+    } catch (e) { console.error(`[tgcode] curl ${method}: ${e}`); resolve(null) }
+  })
+}
 async function tg(method: string, params: Any): Promise<Any> {
   const t = token()
   if (!t) return null
@@ -57,8 +93,8 @@ async function tg(method: string, params: Any): Promise<Any> {
     if (!j.ok) console.error(`[tgcode] ${method}: ${j.description}`)
     return j.ok ? j.result : null
   } catch (e) {
-    console.error(`[tgcode] ${method}: ${e}`)
-    return null
+    if (!existsSync(PIN_FLAG)) { console.error(`[tgcode] ${method}: ${e}`); return null }
+    return tgCurl(method, params)      // домен недоступен — прямой IP, как у демона
   }
 }
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
