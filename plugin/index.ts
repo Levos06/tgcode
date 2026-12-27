@@ -6,7 +6,7 @@
 // Обратное направление (топик → сессия) — демон daemon/tg_mirror.py.
 // Состояние: $TGCODE_HOME (по умолчанию ~/.config/tgcode)/{config,topics,injected,permissions}.json
 
-import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, unlinkSync, renameSync, openSync, readSync, closeSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, unlinkSync, renameSync, openSync, readSync, closeSync, appendFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -51,6 +51,15 @@ function token(): string {
 const PIN_FLAG = `${DIR}/pin_telegram_ip`
 // Дочерние сессии — порождены другими сессиями (не Львом): им топик не создаётся и они не зеркалятся,
 // как сабагенты. sid → { at, why, title }
+// Журнал решений зеркала по «💬» (что ушло в топик, что пропущено и почему): ~/.config/tgcode/echo.log
+function trace(line: string) {
+  try {
+    const p = `${DIR}/echo.log`
+    if (existsSync(p) && statSync(p).size > 2_000_000) writeFileSync(p, "")
+    appendFileSync(p, `${new Date().toISOString()} ${line.replace(/\s*\n\s*/g, " ")}\n`)
+  } catch { /* журнал не должен мешать зеркалу */ }
+}
+
 const CHILDREN = `${DIR}/children.json`
 // Журнал сервера OpenCode: CLI пишет туда строку «cli starting» с аргументами — до того, как идёт запрос
 const OC_LOG = process.env.TGCODE_OC_LOG || `${homedir()}/.local/share/opencode/log/opencode.log`
@@ -435,41 +444,52 @@ export default {
             const text = (ev.data.text ?? "").trim()
             if (text) await send(sid, info.title, text)
           } else {
-            // «💬» показываем на каждый НОВЫЙ промпт — все сообщения пользователя после последнего показанного.
-            // Мост присылает по несколько промптов в одну секунду (27.12 18:01: «1 …» и «2. да» одним моментом),
-            // событие доставки приходит на каждое — и прежняя логика «взять последнее сообщение» на обоих
-            // событиях видела одно и то же: отражалось только второе из пары. Событие срабатывает и при
-            // пробуждении фоновым сторожем — тогда новых сообщений нет, и ничего не повторяется (20.12: три одинаковых).
+            // «💬» показываем на каждый НОВЫЙ промпт хозяина — все его сообщения после последнего показанного.
+            // Источник — контекст сессии; после сжатия старых сообщений в нём нет, поэтому отметка хранит и время:
+            // id ещё в контексте → берём сообщения после него; id исчез (сжатие) → берём созданные позже отметки.
+            // 27.12: отметка по одному id после сжатия терялась, а запасной путь смотрел только на последнее
+            // сообщение контекста (это уже ответ ассистента) — промпты из десктопа перестали отражаться во всех
+            // больших сессиях. Мост присылает и по несколько промптов подряд — отражаем каждое.
+            // Не отражаем: реплику из топика (демон ставит метку в injected.json ДО отправки в сессию), пересланное
+            // старым шлюзом (tg_gateway.py: «НОВОЕ В Telegram [чат] от Имя: текст») и промпты сторожей с тегом «[ … ]».
             const msgs = await ctx.session.context({ sessionID: sid })
+            const created = (m: Any): number => Number(m?.time?.created ?? 0)
+            const isUser = (m: Any): boolean => m?.type === "user" && String(m.text ?? "").trim() !== ""
             const echoed = load(ECHOED_LOC, {})
-            const seenAt = msgs.findIndex((m: Any) => m.id && m.id === echoed[sid])
-            const fresh = (seenAt >= 0 ? msgs.slice(seenAt + 1) : [...msgs].reverse().slice(0, 1))
-              .filter((m: Any) => m.type === "user" && (m.text ?? "").trim())
+            const mark = echoed[sid]                                   // {id, ts}; в старом формате — строка с id
+            const pid = typeof mark === "string" ? mark : mark?.id
+            const pts = mark && typeof mark === "object" ? Number(mark.ts ?? 0) : 0
+            const seenAt = msgs.findIndex((m: Any) => m.id && m.id === pid)
+            let cand: Any[]
+            if (seenAt >= 0) cand = msgs.slice(seenAt + 1)
+            else if (pts > 0) cand = msgs.filter((m: Any) => created(m) > pts)
+            else cand = [...msgs].reverse().filter(isUser).slice(0, 1).filter((m: Any) => Date.now() - created(m) < 300000)
+            const fresh = cand.filter(isUser)
             const inj = load(INJECTED, {})
             for (const m of fresh) {
               const text = String(m.text ?? "").trim()
-              // Промпт, пересланный в сессию старым шлюзом (tg_gateway.py: «НОВОЕ В Telegram [чат] от Имя: текст»),
-              // — это реплика из Telegram (обычно заказчика), а не хозяина: в топик её обратно не отражаем.
-              // 27.12 18:07 такое отражение с подписью «💬 Лев» выглядело как дубль собственного сообщения.
-              if (/^НОВОЕ В Telegram \[/.test(text)) continue
-              const j = inj[sid]
-              // «уже написано в ТГ»: текст совпадает — и запись ещё не израсходована. Окно 30 минут:
-              // 20.12 промпт из ТГ ждал в очереди 3 минуты, пока сессия была занята, окно в 180 с
-              // истекло — и «💬 Лев» продублировал сообщение, которое и так пришло из топика.
-              if (j && String(j.text ?? "").trim() === text && Date.now() - j.ts < 1800000) {
-                delete inj[sid]                      // израсходовали: тот же текст с десктопа покажем
+              const note = (what: string) => trace(`${sid.slice(-8)} ${what} ${String(m.id).slice(-6)} «${text.slice(0, 60)}»`)
+              if (/^(НОВОЕ В Telegram \[|\[[^\]\n]{2,40}\])/.test(text)) { note("пропуск: служебное или шлюз"); continue }
+              const list: Any[] = Array.isArray(inj[sid]) ? inj[sid] : inj[sid] ? [inj[sid]] : []
+              const k = list.findIndex((x: Any) => String(x?.text ?? "").trim() === text
+                && Date.now() - x.ts < 1800000 && created(m) >= x.ts - 2000)
+              if (k >= 0) {                                           // уже написано в ТГ: метка израсходована
+                list.splice(k, 1)
+                inj[sid] = list
                 save(INJECTED, inj)
+                note("пропуск: пришло из топика")
                 continue
               }
               // метка хозяина (owner_label в config.json) — по ней видно, чья это реплика
               const topic = await topicFor(sid, info.title)
-              if (topic) await post(topic,
+              const ok = topic ? await post(topic,
                 `💬 <b>${esc(String(config().owner_label || "You"))}</b>\n<blockquote expandable>${esc(text.slice(0, 3500))}</blockquote>`,
-                { parse_mode: "HTML" })
+                { parse_mode: "HTML" }) : false
+              note(ok ? "показано в топике" : topic ? "НЕ ОТПРАВЛЕНО в Telegram" : "пропуск: у сессии нет топика")
             }
-            const shown = fresh.length ? fresh[fresh.length - 1].id : null
-            if (shown && echoed[sid] !== shown) {
-              echoed[sid] = shown
+            const shown = fresh.length ? fresh[fresh.length - 1] : null
+            if (shown && pid !== shown.id) {
+              echoed[sid] = { id: shown.id, ts: created(shown) || Date.now() }
               save(ECHOED_LOC, echoed)
             }
           }

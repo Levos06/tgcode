@@ -307,7 +307,13 @@ def send_prompt(sid, text, files=None):
     """Промпт в сессию. Метка ставится ДО отправки: событие о доставке приходит
     раньше, чем вернётся HTTP-ответ, и плагин не должен эхом повторить реплику."""
     inj = load(INJ, {})
-    inj[sid] = {"text": text, "ts": int(time.time() * 1000)}
+    cur = inj.get(sid)
+    lst = cur if isinstance(cur, list) else ([cur] if cur else [])
+    # меток может быть несколько: Лев пишет подряд два сообщения, сессия занята — обе ждут доставки
+    now = int(time.time() * 1000)
+    lst = [x for x in lst if now - x.get("ts", 0) < 1800000][-19:]
+    lst.append({"text": text, "ts": now})
+    inj[sid] = lst
     save(INJ, inj)
     body = {"text": text}
     if files:
