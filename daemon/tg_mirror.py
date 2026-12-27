@@ -288,19 +288,26 @@ def reply(chat_id, thread_id, text):
 
 
 # ── доставка в сессию ──────────────────────────────────────────────────────────
-seen_ok = True   # реакция «прочитано» разрешена (выключается только при отказе Telegram по правам)
+seen_ok = True    # реакция «прочитано» разрешена (выключается только при отказе Telegram по правам)
+seen_off_at = 0   # когда выключили — чтобы через 10 минут попробовать снова
 
 
 def mark_seen(chat_id, message_id):
     """Реакция 👀 на сообщение владельца — видно, что дошло, ещё до ответа.
-    Сетевой сбой — не повод выключать: попробуем на следующем сообщении."""
-    global seen_ok
+    Выключается только при настоящей нехватке прав и не навсегда: через 10 минут пробует снова.
+    Сетевой сбой и «message to react not found» (удалённое или чужое сообщение) — не повод выключать:
+    27.12 21:18 одна такая ошибка сняла 👀 со всех последующих сообщений, включая голосовые."""
+    global seen_ok, seen_off_at
     if not seen_ok:
-        return
+        if time.time() - seen_off_at < 600:
+            return
+        seen_ok = True
+        log("реакция «прочитано» снова включена (прошло 10 минут)")
     if tg("setMessageReaction", chat_id=chat_id, message_id=message_id,
-          reaction=[{"type": "emoji", "emoji": "👀"}]) is None and LAST_ERROR.startswith("api:"):
-        seen_ok = False
-        log(f"реакция «прочитано» отключена: {LAST_ERROR}")
+          reaction=[{"type": "emoji", "emoji": "👀"}]) is None and LAST_ERROR.startswith("api:") \
+            and re.search(r"rights|forbidden|REACTION|CHAT_", LAST_ERROR, re.I):
+        seen_ok, seen_off_at = False, time.time()
+        log(f"реакция «прочитано» отключена на 10 минут: {LAST_ERROR}")
 
 
 def send_prompt(sid, text, files=None):
@@ -1005,8 +1012,16 @@ def handle_message(msg):
         mark_seen(chat["id"], msg["message_id"])
         text = transcribe(p) if p else None
         if not text:
-            return reply(chat["id"], thread, "Не расслышал голосовое — напиши текстом.")
+            return tg("sendMessage", chat_id=chat["id"], message_thread_id=thread,
+                      reply_parameters={"message_id": msg["message_id"]},
+                      text="Не расслышал голосовое — напиши текстом.")
         voice = True
+        # Расшифровка — ответом бота на само голосовое, только в топик (в сессию не идёт): видно, что дошло
+        # и что именно расслышано (Лев, 27.12: «не ставится реакция, и я не понимаю, расшифровано оно или нет»).
+        tg("sendMessage", chat_id=chat["id"], message_thread_id=thread,
+           reply_parameters={"message_id": msg["message_id"]}, parse_mode="HTML",
+           text="🎙 <b>Расшифровка голосового</b>\n<blockquote expandable>" + esc(text)[:3500] + "</blockquote>")
+        log(f"расшифровка голосового → ответом в топик {thread}")
     elif msg.get("photo"):
         big = max(msg["photo"], key=lambda s: s.get("file_size") or 0)
         p = download(big["file_id"], "photo.jpg")
