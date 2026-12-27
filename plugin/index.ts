@@ -435,32 +435,39 @@ export default {
             const text = (ev.data.text ?? "").trim()
             if (text) await send(sid, info.title, text)
           } else {
-            // «💬» показываем только на НОВЫЙ промпт. Событие доставки срабатывает
-            // и при пробуждении сессии фоновым сторожем (тик каждые полчаса) — тогда
-            // последний промпт тот же, и повторять его не нужно (20.12: три одинаковых).
+            // «💬» показываем на каждый НОВЫЙ промпт — все сообщения пользователя после последнего показанного.
+            // Мост присылает по несколько промптов в одну секунду (27.12 18:01: «1 …» и «2. да» одним моментом),
+            // событие доставки приходит на каждое — и прежняя логика «взять последнее сообщение» на обоих
+            // событиях видела одно и то же: отражалось только второе из пары. Событие срабатывает и при
+            // пробуждении фоновым сторожем — тогда новых сообщений нет, и ничего не повторяется (20.12: три одинаковых).
             const msgs = await ctx.session.context({ sessionID: sid })
-            const last = [...msgs].reverse().find((m: Any) => m.type === "user")
-            const text = (last?.text ?? "").trim()
-            if (!text) continue
             const echoed = load(ECHOED_LOC, {})
-            if (last.id && echoed[sid] === last.id) continue
-            echoed[sid] = last.id
-            save(ECHOED_LOC, echoed)
+            const seenAt = msgs.findIndex((m: Any) => m.id && m.id === echoed[sid])
+            const fresh = (seenAt >= 0 ? msgs.slice(seenAt + 1) : [...msgs].reverse().slice(0, 1))
+              .filter((m: Any) => m.type === "user" && (m.text ?? "").trim())
             const inj = load(INJECTED, {})
-            const j = inj[sid]
-            // «уже написано в ТГ»: текст совпадает — и запись ещё не израсходована. Окно 30 минут:
-            // 20.12 промпт из ТГ ждал в очереди 3 минуты, пока сессия была занята, окно в 180 с
-            // истекло — и «💬 Лев» продублировал сообщение, которое и так пришло из топика.
-            if (j && String(j.text ?? "").trim() === text && Date.now() - j.ts < 1800000) {
-              delete inj[sid]                      // израсходовали: тот же текст с десктопа покажем
-              save(INJECTED, inj)
-              continue
+            for (const m of fresh) {
+              const text = String(m.text ?? "").trim()
+              const j = inj[sid]
+              // «уже написано в ТГ»: текст совпадает — и запись ещё не израсходована. Окно 30 минут:
+              // 20.12 промпт из ТГ ждал в очереди 3 минуты, пока сессия была занята, окно в 180 с
+              // истекло — и «💬 Лев» продублировал сообщение, которое и так пришло из топика.
+              if (j && String(j.text ?? "").trim() === text && Date.now() - j.ts < 1800000) {
+                delete inj[sid]                      // израсходовали: тот же текст с десктопа покажем
+                save(INJECTED, inj)
+                continue
+              }
+              // метка хозяина (owner_label в config.json) — по ней видно, чья это реплика
+              const topic = await topicFor(sid, info.title)
+              if (topic) await post(topic,
+                `💬 <b>${esc(String(config().owner_label || "You"))}</b>\n<blockquote expandable>${esc(text.slice(0, 3500))}</blockquote>`,
+                { parse_mode: "HTML" })
             }
-            // метка хозяина (owner_label в config.json) — по ней видно, чья это реплика
-            const topic = await topicFor(sid, info.title)
-            if (topic) await post(topic,
-              `💬 <b>${esc(String(config().owner_label || "You"))}</b>\n<blockquote expandable>${esc(text.slice(0, 3500))}</blockquote>`,
-              { parse_mode: "HTML" })
+            const shown = fresh.length ? fresh[fresh.length - 1].id : null
+            if (shown && echoed[sid] !== shown) {
+              echoed[sid] = shown
+              save(ECHOED_LOC, echoed)
+            }
           }
         } catch (e) {
           console.error("[tgcode]", e)
